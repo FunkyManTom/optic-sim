@@ -48,7 +48,7 @@ export function budgetCsv(r: SimResult, els: Element[]): string {
   for (const d of r.detectors) out.push(row([nameOf(els, d.id), "detector", d.power_w, d.fraction]));
   for (const e of r.elements) out.push(row([nameOf(els, e.id), "absorbed", e.absorbed_w, e.absorbed_fraction]));
   const a = r.accounting;
-  for (const [k, v] of [["escaped", a.escaped_w], ["below threshold", a.below_threshold_w], ["max interactions", a.max_depth_w], ["converted (nonlinear)", a.converted_w ?? 0], ["unaccounted", a.unaccounted_w]] as [string, number][])
+  for (const [k, v] of [["escaped", a.escaped_w], ["below threshold", a.below_threshold_w], ["roulette (statistical)", a.roulette_w ?? 0], ["max interactions", a.max_depth_w], ["converted (nonlinear)", a.converted_w ?? 0], ["unaccounted", a.unaccounted_w]] as [string, number][])
     out.push(row([k, "accounting", v, v / L]));
   out.push(row(["launched", "accounting", a.launched_w, 1]));
   return out.join("\n");

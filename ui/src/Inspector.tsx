@@ -1,9 +1,9 @@
 // Property editor for the selected element, plus physics helpers.
 import { useEffect, useState, type ReactNode } from "react";
-import type { Angular, Coating, Element, Lidt, Emission, Emitter, GratingModel, Hole, MaterialInfo, Polarization, Spectrum, StackSurface, ThermalMaterialInfo } from "./types";
+import type { Angular, Coating, Element, Lidt, Emission, Emitter, GratingModel, Hole, MaterialInfo, Polarization, Spectrum, StackSurface, ThermalMaterialInfo, TubeSegment } from "./types";
 import { api, indexAt } from "./api";
 import { LineChart } from "./charts";
-import { fmt } from "./geom";
+import { fmt, toWorld, tubeStations } from "./geom";
 import { KIND_LABEL } from "./presets";
 
 export interface Catalog { optical: MaterialInfo[]; thermal: ThermalMaterialInfo[] }
@@ -682,6 +682,8 @@ export default function Inspector({ el, cat, onChange, onDelete, onDuplicate }: 
         </Group>
       )}
 
+      {e.kind === "beam_tube" && <TubeEditor e={e} set={set} />}
+
       {e.kind === "beam_dump" && (
         <Group title="Beam dump (perfect absorber)">
           <div className="row3">
@@ -752,7 +754,7 @@ export default function Inspector({ el, cat, onChange, onDelete, onDuplicate }: 
         </>
       )}
 
-      {!["laser_source", "extended_source", "detector", "aperture"].includes(e.kind) && (
+      {!["laser_source", "extended_source", "detector", "aperture", "beam_tube"].includes(e.kind) && (
         <LidtEditor l={e.lidt} onChange={(l) => set({ lidt: l } as Partial<Element>)} />
       )}
       {e.kind === "detector" && (
@@ -764,9 +766,70 @@ export default function Inspector({ el, cat, onChange, onDelete, onDuplicate }: 
             <Num label="Pixels y" value={e.ny} onChange={(v) => set({ ny: Math.max(1, Math.round(v)) })} />
           </div>
           <Check label="Transparent probe (doesn't block)" value={e.transparent} onChange={(v) => set({ transparent: v })} />
+          <Check label="Wave optics (coherent map)" value={e.wave ?? true} onChange={(v) => set({ wave: v } as Partial<Element>)} />
         </Group>
       )}
     </div>
+  );
+}
+
+function TubeEditor({ e, set }: { e: Extract<Element, { kind: "beam_tube" }>; set: (p: Partial<Element>) => void }) {
+  const segs = e.segments;
+  const put = (i: number, g: TubeSegment) => set({ segments: segs.map((x, j) => (j === i ? g : x)) } as Partial<Element>);
+  const move = (i: number, d: number) => {
+    const n = [...segs];
+    [n[i], n[i + d]] = [n[i + d], n[i]];
+    set({ segments: n } as Partial<Element>);
+  };
+  const st = tubeStations(segs, 3);
+  const end = st[st.length - 1];
+  const w = (p: [number, number, number]) => toWorld(e, p).map((v) => fmt(v, 4)).join(", ");
+  const dir = (t: [number, number, number]) => { const o = toWorld(e, [0, 0, 0]), q = toWorld(e, t); return [0, 1, 2].map((i) => fmt(q[i] - o[i], 3)).join(", "); };
+  const corners = st.filter((p) => p.mitre);
+  return (
+    <Group title="Beam tube (perfect absorber)">
+      <div className="row2">
+        <Num label="Inner diameter" unit="mm" value={e.inner_diameter_mm} onChange={(v) => set({ inner_diameter_mm: v } as Partial<Element>)} />
+        <Num label="Wall" unit="mm" value={e.wall_mm} onChange={(v) => set({ wall_mm: v } as Partial<Element>)} />
+      </div>
+      <div className="muted small">Starts at the element position heading along its axis. Bend direction: 0° = sideways (local +x), 90° = up (local +y). Radius 0 = mitred corner (elbow for a fold mirror).</div>
+      {segs.map((g, i) => (
+        <div key={i} className="tube-seg">
+          <div className="tube-head">
+            <span>{i + 1}. {g.type === "straight" ? "Straight" : g.radius_mm === 0 ? "Mitred corner" : "Bend"}</span>
+            <span className="tube-btns">
+              <button className="mini" disabled={i === 0} onClick={() => move(i, -1)} title="move up">↑</button>
+              <button className="mini" disabled={i === segs.length - 1} onClick={() => move(i, 1)} title="move down">↓</button>
+              <button className="mini" disabled={segs.length === 1} onClick={() => set({ segments: segs.filter((_, j) => j !== i) } as Partial<Element>)} title="remove">✕</button>
+            </span>
+          </div>
+          {g.type === "straight" ? (
+            <Num label="Length" unit="mm" value={g.length_mm} onChange={(v) => put(i, { ...g, length_mm: v })} />
+          ) : (
+            <div className="row3">
+              <Num label="Radius" unit="mm" value={g.radius_mm} onChange={(v) => put(i, { ...g, radius_mm: v })} title="centreline radius; 0 = mitred corner" />
+              <Num label="Angle" unit="°" value={g.angle_deg} onChange={(v) => put(i, { ...g, angle_deg: v })} />
+              <Num label="Toward" unit="°" value={g.toward_deg} onChange={(v) => put(i, { ...g, toward_deg: v })} title="0 = local +x (sideways), 90 = local +y (up), 180, 270" />
+            </div>
+          )}
+        </div>
+      ))}
+      <div className="row3">
+        <button className="mini" onClick={() => set({ segments: [...segs, { type: "straight", length_mm: 100 }] } as Partial<Element>)}>+ straight</button>
+        <button className="mini" onClick={() => set({ segments: [...segs, { type: "bend", radius_mm: Math.max(50, 3 * (e.inner_diameter_mm / 2 + e.wall_mm)), angle_deg: 90, toward_deg: 0 }] } as Partial<Element>)}>+ bend</button>
+        <button className="mini" onClick={() => set({ segments: [...segs, { type: "bend", radius_mm: 0, angle_deg: 90, toward_deg: 0 }, { type: "straight", length_mm: 100 }] } as Partial<Element>)}>+ mitred corner</button>
+      </div>
+      <div className="muted small">
+        Length {fmt(end.s, 4)} mm · exit at ({w(end.c)}) mm heading ({dir(end.t)})
+        {corners.map((p, i) => {
+          // fold mirror: its local +z (back) must point along t_in − t_out (world); local z = (cos p cos y, cos p sin y, sin p)
+          const o = toWorld(e, [0, 0, 0]), a = toWorld(e, p.tIn!), b = toWorld(e, p.t);
+          const d = [0, 1, 2].map((k) => (a[k] - o[k]) - (b[k] - o[k])), l = Math.hypot(d[0], d[1], d[2]);
+          const pitch = (Math.asin(d[2] / l) * 180) / Math.PI, yaw = (Math.atan2(d[1], d[0]) * 180) / Math.PI;
+          return <div key={i}>Corner {i + 1} at ({w(p.c)}) mm — a fold mirror there needs yaw {fmt(yaw, 4)}°, pitch {fmt(pitch, 4)}°</div>;
+        })}
+      </div>
+    </Group>
   );
 }
 

@@ -89,6 +89,23 @@ impl Mesh {
         Ok(m)
     }
 
+    /// Mesh from explicit triangles (generated geometry, full f64 precision).
+    pub fn from_tris(name: &str, tris: Vec<[Vec3; 3]>) -> Result<Mesh, String> {
+        if tris.is_empty() {
+            return Err(format!("mesh '{name}' has no triangles"));
+        }
+        let mut bb = Aabb::empty();
+        for t in &tris {
+            t.iter().for_each(|p| bb.grow(*p));
+        }
+        let center = (bb.lo + bb.hi) * 0.5;
+        let radius = (bb.hi - bb.lo).norm() * 0.5;
+        let mut m = Mesh { name: name.into(), tris, nodes: vec![], center, radius };
+        let n = m.tris.len();
+        m.build(0, n);
+        Ok(m)
+    }
+
     fn bounds(&self, s: usize, e: usize) -> Aabb {
         let mut bb = Aabb::empty();
         for t in &self.tris[s..e] {

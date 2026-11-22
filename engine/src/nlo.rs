@@ -318,112 +318,153 @@ pub fn solve(st: &Setup, beams: &[InputBeam]) -> NloResult {
         t
     };
 
-    for _r in 0..nreal {
-        let t1 = tilt_of(b1, &mut rng, n1);
-        let t2 = if shg { t1 } else { tilt_of(b2, &mut rng, n2) };
-        for (si, &(tt, rel, wgt)) in st.slices.iter().enumerate() {
-            let mut a1 = init(b1, n1, b1.power_w * rel, t1);
-            let mut a2 = if shg && shg_type1 { vec![] } else { init(b2, n2, b2.power_w * rel, t2) };
-            let pin1 = power(&a1, n1);
-            let pin2 = if a2.is_empty() { 0.0 } else { power(&a2, n2) };
-            let in1_map: Vec<f64> = a1.iter().map(|z| z.norm_sqr()).collect();
-            let mut a3 = vec![c(0.0, 0.0); n * n];
-            let lin = |a: &mut Vec<C64>, p: &Vec<C64>| {
-                if a.is_empty() {
-                    return;
-                }
-                fft2(&fwd, a, n);
-                a.iter_mut().zip(p).for_each(|(z, q)| *z *= q);
-                fft2(&inv, a, n);
-                let s = 1.0 / (n * n) as f64;
-                a.iter_mut().for_each(|z| *z *= s);
-            };
-            for step in 0..nz {
-                lin(&mut a1, &h1);
-                lin(&mut a2, &h2);
-                lin(&mut a3, &h3);
-                // nonlinear step at z_mid (RK4, pointwise)
-                let z = (step as f64 + 0.5) * dz_m;
-                let i = c(0.0, 1.0);
-                for k in 0..n * n {
-                    let f = |z: f64, x1: C64, x2: C64, x3: C64| -> (C64, C64, C64) {
-                        let e = c(0.0, -dk_m * z).exp();
-                        if shg && shg_type1 {
-                            (i * g1 * x3 * x1.conj() * e, c(0.0, 0.0), i * g3 * x1 * x1 * e.conj())
-                        } else {
-                            (i * g1 * x3 * x2.conj() * e, i * g2 * x3 * x1.conj() * e, i * g3 * x1 * x2 * e.conj())
-                        }
-                    };
-                    let x1 = a1[k];
-                    let x2 = if a2.is_empty() { c(0.0, 0.0) } else { a2[k] };
-                    let x3 = a3[k];
-                    let z0 = z - 0.5 * dz_m;
-                    let (k1a, k1b, k1c) = f(z0, x1, x2, x3);
-                    let hh = 0.5 * dz_m;
-                    let (k2a, k2b, k2c) = f(z0 + hh, x1 + k1a * hh, x2 + k1b * hh, x3 + k1c * hh);
-                    let (k3a, k3b, k3c) = f(z0 + hh, x1 + k2a * hh, x2 + k2b * hh, x3 + k2c * hh);
-                    let (k4a, k4b, k4c) = f(z0 + dz_m, x1 + k3a * dz_m, x2 + k3b * dz_m, x3 + k3c * dz_m);
-                    a1[k] = x1 + (k1a + k2a * 2.0 + k3a * 2.0 + k4a) * (dz_m / 6.0);
-                    if !a2.is_empty() {
-                        a2[k] = x2 + (k1b + k2b * 2.0 + k3b * 2.0 + k4b) * (dz_m / 6.0);
-                    }
-                    a3[k] = x3 + (k1c + k2c * 2.0 + k3c * 2.0 + k4c) * (dz_m / 6.0);
-                }
-                lin(&mut a1, &h1);
-                lin(&mut a2, &h2);
-                lin(&mut a3, &h3);
+    // Independent (realisation, pulse slice) jobs run in parallel; their sums are folded in a
+    // fixed order afterwards, so results do not depend on the thread count.
+    struct Job {
+        si: usize,
+        tt: f64,
+        w: f64,
+        pin: [f64; 2],
+        pout: f64,
+        left: [f64; 2],
+        dep_num: Vec<f64>,
+        dep_den: Vec<f64>,
+        mom: [[f64; 6]; 2],
+    }
+    let tilts: Vec<([f64; 2], [f64; 2])> = (0..nreal)
+        .map(|_| {
+            let t1 = tilt_of(b1, &mut rng, n1);
+            let t2 = if shg { t1 } else { tilt_of(b2, &mut rng, n2) };
+            (t1, t2)
+        })
+        .collect();
+    let jobs: Vec<(usize, usize)> = (0..nreal).flat_map(|r| (0..st.slices.len()).map(move |si| (r, si))).collect();
+    let run_job = |&(r, si): &(usize, usize)| -> Job {
+        let (t1, t2) = tilts[r];
+        let (tt, rel, wgt) = st.slices[si];
+        let mut a1 = init(b1, n1, b1.power_w * rel, t1);
+        let mut a2 = if shg && shg_type1 { vec![] } else { init(b2, n2, b2.power_w * rel, t2) };
+        let pin1 = power(&a1, n1);
+        let pin2 = if a2.is_empty() { 0.0 } else { power(&a2, n2) };
+        let in1_map: Vec<f64> = a1.iter().map(|z| z.norm_sqr()).collect();
+        let mut a3 = vec![c(0.0, 0.0); n * n];
+        let lin = |a: &mut Vec<C64>, p: &Vec<C64>| {
+            if a.is_empty() {
+                return;
             }
-            let pout = power(&a3, n3);
-            let pl1 = power(&a1, n1);
-            let pl2 = if a2.is_empty() { 0.0 } else { power(&a2, n2) };
-            let w = wgt / nreal as f64;
-            e_in += (pin1 + pin2) * w;
-            e_out += pout * w;
-            e_in_each[0] += pin1 * w;
-            e_in_each[1] += pin2 * w;
-            e_left[0] += pl1 * w;
-            e_left[1] += pl2 * w;
+            fft2(&fwd, a, n);
+            a.iter_mut().zip(p).for_each(|(z, q)| *z *= q);
+            fft2(&inv, a, n);
+            let s = 1.0 / (n * n) as f64;
+            a.iter_mut().for_each(|z| *z *= s);
+        };
+        // symmetric split step: half linear step, then (nonlinear, full linear) × nz with the
+        // last linear step halved — identical to half–NL–half per step, with half the FFTs
+        lin(&mut a1, &h1);
+        lin(&mut a2, &h2);
+        lin(&mut a3, &h3);
+        for step in 0..nz {
+            // nonlinear step at z_mid (RK4, pointwise)
+            let z = (step as f64 + 0.5) * dz_m;
+            let i = c(0.0, 1.0);
             for k in 0..n * n {
-                dep_num[k] += a1[k].norm_sqr() * w;
-                dep_den[k] += in1_map[k] * w;
-            }
-            t_mom.0 += pout * w;
-            t_mom.1 += pout * w * tt;
-            t_mom.2 += pout * w * tt * tt;
-            slice_out[si] += pout / nreal as f64;
-            // spatial and angular moments of the generated field (reduced slopes, n₃ θ)
-            let mut spec = a3.clone();
-            fft2(&fwd, &mut spec, n);
-            for iy in 0..n {
-                for ix in 0..n {
-                    let kk = iy * n + ix;
-                    let ii = a3[kk].norm_sqr();
-                    let xs = [(ix as f64 - (n / 2) as f64) * d, (iy as f64 - (n / 2) as f64) * d];
-                    let si = spec[kk].norm_sqr();
-                    let us = [2.0 * PI * (ix as f64 - (n / 2) as f64) * df / k3 * n3, 2.0 * PI * (iy as f64 - (n / 2) as f64) * df / k3 * n3];
-                    for a in 0..2 {
-                        mom[a][0] += ii * w;
-                        mom[a][1] += ii * xs[a] * w;
-                        mom[a][2] += ii * xs[a] * xs[a] * w;
-                        // angular moments from the spectrum, normalised later by Σspec
-                        mom[a][3] += si * us[a] * w;
-                        mom[a][4] += si * us[a] * us[a] * w;
+                let f = |z: f64, x1: C64, x2: C64, x3: C64| -> (C64, C64, C64) {
+                    let e = c(0.0, -dk_m * z).exp();
+                    if shg && shg_type1 {
+                        (i * g1 * x3 * x1.conj() * e, c(0.0, 0.0), i * g3 * x1 * x1 * e.conj())
+                    } else {
+                        (i * g1 * x3 * x2.conj() * e, i * g2 * x3 * x1.conj() * e, i * g3 * x1 * x2 * e.conj())
                     }
+                };
+                let x1 = a1[k];
+                let x2 = if a2.is_empty() { c(0.0, 0.0) } else { a2[k] };
+                let x3 = a3[k];
+                let z0 = z - 0.5 * dz_m;
+                let (k1a, k1b, k1c) = f(z0, x1, x2, x3);
+                let hh = 0.5 * dz_m;
+                let (k2a, k2b, k2c) = f(z0 + hh, x1 + k1a * hh, x2 + k1b * hh, x3 + k1c * hh);
+                let (k3a, k3b, k3c) = f(z0 + hh, x1 + k2a * hh, x2 + k2b * hh, x3 + k2c * hh);
+                let (k4a, k4b, k4c) = f(z0 + dz_m, x1 + k3a * dz_m, x2 + k3b * dz_m, x3 + k3c * dz_m);
+                a1[k] = x1 + (k1a + k2a * 2.0 + k3a * 2.0 + k4a) * (dz_m / 6.0);
+                if !a2.is_empty() {
+                    a2[k] = x2 + (k1b + k2b * 2.0 + k3b * 2.0 + k4b) * (dz_m / 6.0);
+                }
+                a3[k] = x3 + (k1c + k2c * 2.0 + k3c * 2.0 + k4c) * (dz_m / 6.0);
+            }
+            let last = step + 1 == nz;
+            lin(&mut a1, if last { &h1 } else { &prop1 });
+            lin(&mut a2, if last { &h2 } else { &prop2 });
+            lin(&mut a3, if last { &h3 } else { &prop3 });
+        }
+        let w = wgt / nreal as f64;
+        let mut mom = [[0.0f64; 6]; 2];
+        // spatial and angular moments of the generated field (reduced slopes, n₃ θ)
+        let mut spec = a3.clone();
+        fft2(&fwd, &mut spec, n);
+        for iy in 0..n {
+            for ix in 0..n {
+                let kk = iy * n + ix;
+                let ii = a3[kk].norm_sqr();
+                let xs = [(ix as f64 - (n / 2) as f64) * d, (iy as f64 - (n / 2) as f64) * d];
+                let si = spec[kk].norm_sqr();
+                let us = [2.0 * PI * (ix as f64 - (n / 2) as f64) * df / k3 * n3, 2.0 * PI * (iy as f64 - (n / 2) as f64) * df / k3 * n3];
+                for a in 0..2 {
+                    mom[a][0] += ii * w;
+                    mom[a][1] += ii * xs[a] * w;
+                    mom[a][2] += ii * xs[a] * xs[a] * w;
+                    // angular moments from the spectrum, normalised later by Σspec
+                    mom[a][3] += si * us[a] * w;
+                    mom[a][4] += si * us[a] * us[a] * w;
                 }
             }
-            // ⟨x u⟩ via (1/k) Im(E* ∂E/∂x) (Wigner first moment), reduced by n₃
-            for iy in 1..n - 1 {
-                for ix in 1..n - 1 {
-                    let kk = iy * n + ix;
-                    let e = a3[kk];
-                    let dx = (a3[kk + 1] - a3[kk - 1]) / (2.0 * d);
-                    let dy = (a3[kk + n] - a3[kk - n]) / (2.0 * d);
-                    let xs = [(ix as f64 - (n / 2) as f64) * d, (iy as f64 - (n / 2) as f64) * d];
-                    let gx = (e.conj() * dx).im / k3 * n3;
-                    let gy = (e.conj() * dy).im / k3 * n3;
-                    mom[0][5] += xs[0] * gx * w;
-                    mom[1][5] += xs[1] * gy * w;
-                }
+        }
+        // ⟨x u⟩ via (1/k) Im(E* ∂E/∂x) (Wigner first moment), reduced by n₃
+        for iy in 1..n - 1 {
+            for ix in 1..n - 1 {
+                let kk = iy * n + ix;
+                let e = a3[kk];
+                let dx = (a3[kk + 1] - a3[kk - 1]) / (2.0 * d);
+                let dy = (a3[kk + n] - a3[kk - n]) / (2.0 * d);
+                let xs = [(ix as f64 - (n / 2) as f64) * d, (iy as f64 - (n / 2) as f64) * d];
+                let gx = (e.conj() * dx).im / k3 * n3;
+                let gy = (e.conj() * dy).im / k3 * n3;
+                mom[0][5] += xs[0] * gx * w;
+                mom[1][5] += xs[1] * gy * w;
+            }
+        }
+        Job {
+            si,
+            tt,
+            w,
+            pin: [pin1, pin2],
+            pout: power(&a3, n3),
+            left: [power(&a1, n1), if a2.is_empty() { 0.0 } else { power(&a2, n2) }],
+            dep_num: a1.iter().map(|z| z.norm_sqr() * w).collect(),
+            dep_den: in1_map.iter().map(|v| v * w).collect(),
+            mom,
+        }
+    };
+    let done: Vec<Job> = {
+        use rayon::prelude::*;
+        jobs.par_iter().map(run_job).collect()
+    };
+    for j in &done {
+        let w = j.w;
+        e_in += (j.pin[0] + j.pin[1]) * w;
+        e_out += j.pout * w;
+        e_in_each[0] += j.pin[0] * w;
+        e_in_each[1] += j.pin[1] * w;
+        e_left[0] += j.left[0] * w;
+        e_left[1] += j.left[1] * w;
+        dep_num.iter_mut().zip(&j.dep_num).for_each(|(a, b)| *a += b);
+        dep_den.iter_mut().zip(&j.dep_den).for_each(|(a, b)| *a += b);
+        t_mom.0 += j.pout * w;
+        t_mom.1 += j.pout * w * j.tt;
+        t_mom.2 += j.pout * w * j.tt * j.tt;
+        slice_out[j.si] += j.pout / nreal as f64;
+        for a in 0..2 {
+            for m in 0..6 {
+                mom[a][m] += j.mom[a][m];
             }
         }
     }

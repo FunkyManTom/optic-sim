@@ -75,6 +75,8 @@ export interface MeshSpec {
   indices: number[];
 }
 
+export type TubeSegment = { type: "straight"; length_mm: number } | { type: "bend"; radius_mm: number; angle_deg: number; toward_deg: number };
+export interface TubeResult { id: string; name: string; length_mm: number; absorbed_w: number; absorbed_fraction: number; strike_mm: [number, number] | null; peak_irradiance_w_cm2: number; peak_at_mm: number; bin_mm: number; profile_w_per_mm: number[] }
 export type Hole = { type: "circle"; diameter_mm: number } | { type: "rect"; width_mm: number; height_mm: number };
 
 export interface Thermal {
@@ -113,8 +115,9 @@ export type ElementKindData =
   | { kind: "waveplate"; diameter_mm: number; thickness_mm: number; material: string; axis_deg: number; coating: Coating }
   | { kind: "polarizer"; diameter_mm: number; axis_deg: number; transmission: number; extinction_ratio: number }
   | { kind: "aperture"; outer_mm: number; hole: Hole }
+  | { kind: "beam_tube"; inner_diameter_mm: number; wall_mm: number; segments: TubeSegment[]; tolerance_mm?: number }
   | { kind: "beam_dump"; width_mm: number; height_mm: number; depth_mm: number; thermal_material: string; thermal?: Thermal | null; convection_w_m2k: number; ambient_c: number; duration_s: number }
-  | { kind: "detector"; width_mm: number; height_mm: number; nx: number; ny: number; transparent: boolean }
+  | { kind: "detector"; width_mm: number; height_mm: number; nx: number; ny: number; transparent: boolean; wave?: boolean }
   | { kind: "beam_displacer"; width_mm: number; height_mm: number; length_mm: number; material: string; axis_deg: number; coating: Coating }
   | { kind: "nonlinear_crystal"; width_mm: number; height_mm: number; length_mm: number; material: string; theta_deg: number; axis_azimuth_deg: number; phi_deg: number; process: "shg_i" | "shg_ii" | "sfg_i" | "sfg_ii"; d_eff_pm_v?: number | null; coating: Coating; grid: number }
   | { kind: "assembly"; part_number: string; description: string; surfaces: StackSurface[]; meshes: MeshSpec[]; notes: string[] };
@@ -126,6 +129,7 @@ export interface Settings {
   rays_per_source: number;
   mode: "split" | "monte_carlo";
   min_relative_power: number;
+  roulette_relative_power?: number;
   max_depth: number;
   seed: number;
   record_rays: number;
@@ -180,10 +184,11 @@ export interface SimResult {
   elements: { id: string; name: string; absorbed_w: number; absorbed_fraction: number }[];
   detectors: DetectorResult[];
   thermal: ThermalResult[];
+  tubes?: TubeResult[];
   caustics: Caustic[];
-  accounting: { launched_w: number; absorbed_w: number; detected_w: number; escaped_w: number; below_threshold_w: number; max_depth_w: number; unaccounted_w: number; converted_w?: number; generated_w?: number };
+  accounting: { launched_w: number; absorbed_w: number; detected_w: number; escaped_w: number; below_threshold_w: number; roulette_w?: number; max_depth_w: number; unaccounted_w: number; converted_w?: number; generated_w?: number };
   segments: number[][];
-  stats: { rays_traced: number; segments_traced: number; elapsed_ms: number; threads: number; medium_mismatches: number };
+  stats: { rays_traced: number; segments_traced: number; elapsed_ms: number; threads: number; medium_mismatches: number; phases_ms?: [string, number][] };
   warnings: string[];
   wave: WaveReport;
   safety?: SafetyReport;

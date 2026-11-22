@@ -165,3 +165,7 @@ button.danger-solid { background: #b62324; border-color: #f85149; font-weight: 6
 .export-menu .menu { position: absolute; right: 0; top: 100%; z-index: 20; background: var(--panel, #161b22); border: 1px solid var(--border); border-radius: 6px; display: flex; flex-direction: column; min-width: 220px; padding: 4px; }
 .export-menu .menu button { text-align: left; border: none; background: transparent; }
 .export-menu .menu button:hover { background: rgba(127,127,127,0.15); }
+
+.tube-seg { border-left: 2px solid var(--border, #30363d); padding: 2px 0 2px 8px; margin: 6px 0; }
+.tube-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 2px; }
+.tube-btns { display: flex; gap: 2px; }

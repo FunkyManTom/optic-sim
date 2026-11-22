@@ -33,7 +33,7 @@ export default function Results({ result, elements, selected, onSelect }: { resu
     <div className="results">
       <div className="tabs">
         {tabs.map(([t, l]) => <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{l}</button>)}
-        <span className="stats">{result.stats.rays_traced.toLocaleString()} rays · {result.stats.segments_traced.toLocaleString()} segments · {fmt(result.stats.elapsed_ms, 3)} ms · {result.stats.threads} threads</span>
+        <span className="stats" title={(result.stats.phases_ms ?? []).map(([n, t]) => `${n}: ${fmt(t, 3)} ms`).join("\n")}>{result.stats.rays_traced.toLocaleString()} rays · {result.stats.segments_traced.toLocaleString()} segments · {fmt(result.stats.elapsed_ms, 3)} ms · {result.stats.threads} threads</span>
       </div>
       <div className="tab-body">
         {tab === "power" && (
@@ -59,6 +59,7 @@ export default function Results({ result, elements, selected, onSelect }: { resu
                   )}
                   <tr><td>↗ escaped the setup</td><td>{fmtPower(result.accounting.escaped_w)}</td><td>{fmt((100 * result.accounting.escaped_w) / L, 4)} %</td><td><Bar f={result.accounting.escaped_w / L} color="var(--bad)" /></td></tr>
                   <tr className="dim"><td>below ray-power threshold</td><td>{fmtPower(result.accounting.below_threshold_w)}</td><td>{fmt((100 * result.accounting.below_threshold_w) / L, 3)} %</td><td /></tr>
+                  {(result.accounting.roulette_w ?? 0) !== 0 && <tr className="dim" title="Russian roulette for weak ghost branches redistributes power statistically; this net value averages to zero."><td>roulette (statistical, ≈ 0)</td><td>{fmtPower(result.accounting.roulette_w!)}</td><td>{fmt((100 * result.accounting.roulette_w!) / L, 3)} %</td><td /></tr>}
                   <tr className="dim"><td>exceeded max interactions</td><td>{fmtPower(result.accounting.max_depth_w)}</td><td>{fmt((100 * result.accounting.max_depth_w) / L, 3)} %</td><td /></tr>
                   <tr className="dim"><td>unaccounted (should be ≈ 0)</td><td>{fmtPower(result.accounting.unaccounted_w)}</td><td>{fmt((100 * result.accounting.unaccounted_w) / L, 3)} %</td><td /></tr>
                 </tbody>
@@ -226,6 +227,29 @@ export default function Results({ result, elements, selected, onSelect }: { resu
                   ))}
                 </tbody>
               </table>
+            )}
+            <h4>Beam tubes</h4>
+            {!result.tubes?.length ? <div className="muted small">No beam tube in the scene.</div> : (
+              <>
+                <table className="tbl">
+                  <thead><tr><th>Tube</th><th>Length</th><th>On the wall</th><th>Strikes at s</th><th>Peak wall irradiance</th></tr></thead>
+                  <tbody>
+                    {result.tubes.map((t) => (
+                      <tr key={t.id} className="click" onClick={() => onSelect(t.id)}>
+                        <td>{t.name}</td><td>{fmt(t.length_mm, 4)} mm</td>
+                        <td className={lvlClass(t.absorbed_w > 0 ? "caution" : "ok")}>{t.absorbed_w > 0 ? `${fmtPower(t.absorbed_w)} (${fmt(100 * t.absorbed_fraction, 3)} %)` : "clear"}</td>
+                        <td>{t.strike_mm ? `${fmt(t.strike_mm[0], 4)}–${fmt(t.strike_mm[1], 4)} mm` : "–"}</td>
+                        <td>{t.absorbed_w > 0 ? `${fmt(t.peak_irradiance_w_cm2, 3)} W/cm² at s ≈ ${fmt(t.peak_at_mm, 4)} mm` : "–"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {result.tubes.filter((t) => t.absorbed_w > 0).map((t) => (
+                  <LineChart key={t.id} height={130} xLabel={`${t.name}: arc length from entrance (mm)`} yLabel="W/mm"
+                    series={[{ name: t.name, x: t.profile_w_per_mm.map((_, i) => (i + 0.5) * t.bin_mm), y: t.profile_w_per_mm, color: "#ffa657" }]} />
+                ))}
+                <div className="muted small">Tubes are perfect absorbers. Wall irradiance is for average power (Monte Carlo, Δs × 2.5° wall bins; reads low for beams not much larger than a bin). s is measured along the centreline; near a mitred corner the two legs share s values.</div>
+              </>
             )}
             <h4>B-integral (nonlinear phase)</h4>
             <table className="tbl">

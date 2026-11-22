@@ -38,6 +38,10 @@ pub struct Settings {
     /// Rays whose power drops below this fraction of their launch power are terminated
     /// (the dropped power is reported explicitly).
     pub min_relative_power: f64,
+    /// Split mode: branches weaker than this (relative to the launched ray) are continued by
+    /// Russian roulette — kept with probability P/P_cut at power P_cut — instead of all being
+    /// traced. Unbiased; bounds the combinatorial growth of faint multi-bounce ghosts. 0 = off.
+    pub roulette_relative_power: f64,
     pub max_depth: u32,
     pub seed: u64,
     /// Number of launched rays per source whose full path tree is returned for display.
@@ -90,6 +94,7 @@ impl Default for Settings {
             rays_per_source: 200_000,
             mode: TraceMode::Split,
             min_relative_power: 1e-5,
+            roulette_relative_power: 0.0,
             max_depth: 64,
             seed: 1,
             record_rays: 64,
@@ -491,6 +496,17 @@ pub enum ElementKind {
         #[serde(default = "default_duration")]
         duration_s: f64,
     },
+    /// Radially symmetric beam tube / guard: an opaque, perfectly absorbing pipe that starts at
+    /// the element origin heading along local +z and follows straight sections and circular
+    /// bends (see `tube`).
+    BeamTube {
+        inner_diameter_mm: f64,
+        wall_mm: f64,
+        segments: Vec<TubeSegment>,
+        /// Largest deviation of the tessellated wall from the true surfaces (mm).
+        #[serde(default = "default_tube_tol")]
+        tolerance_mm: f64,
+    },
     /// Uniaxial crystal block with double refraction (e.g. calcite beam displacer). The optic
     /// axis lies in the local x–z plane at `axis_deg` from the local z axis.
     BeamDisplacer {
@@ -547,9 +563,33 @@ pub enum ElementKind {
         /// Transparent probe: records but does not block or perturb the beam.
         #[serde(default)]
         transparent: bool,
+        /// Include this detector in the coherent (wave-optics) calculation. Paths that reach
+        /// no wave-enabled detector are not propagated.
+        #[serde(default = "yes")]
+        wave: bool,
     },
 }
 
+/// One piece of a beam tube's centreline.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TubeSegment {
+    Straight { length_mm: f64 },
+    /// Circular bend of centreline radius `radius_mm` through `angle_deg`. `toward_deg` is the
+    /// bend direction in the current cross-section: 0 = toward the tube's local +x (sideways on
+    /// the table for an unrotated tube), 90 = toward local +y (up). `radius_mm` = 0 makes a
+    /// mitred corner (sharp elbow, e.g. around a fold mirror).
+    Bend {
+        radius_mm: f64,
+        angle_deg: f64,
+        #[serde(default)]
+        toward_deg: f64,
+    },
+}
+
+fn default_tube_tol() -> f64 {
+    0.002
+}
 fn one() -> f64 {
     1.0
 }

@@ -171,6 +171,18 @@ export const PRESETS: Preset[] = [
     make: () => ({ kind: "beam_dump", width_mm: 40, height_mm: 40, depth_mm: 20, thermal_material: "Aluminium 6061, black anodised", convection_w_m2k: 10, ambient_c: 22, duration_s: 600 }),
   },
   {
+    category: "Stops & detection", label: "Beam tube Ø25 × 200 mm", hint: "straight guard, 2 mm wall, absorbing",
+    make: () => ({ kind: "beam_tube", inner_diameter_mm: 25, wall_mm: 2, segments: [{ type: "straight", length_mm: 200 }] }),
+  },
+  {
+    category: "Stops & detection", label: "Beam tube, mitred 90° elbow", hint: "Ø25, 100 mm → corner → 100 mm; place a fold mirror at the corner (pose shown in the inspector)",
+    make: () => ({ kind: "beam_tube", inner_diameter_mm: 25, wall_mm: 2, segments: [{ type: "straight", length_mm: 100 }, { type: "bend", radius_mm: 0, angle_deg: 90, toward_deg: 0 }, { type: "straight", length_mm: 100 }] }),
+  },
+  {
+    category: "Stops & detection", label: "Beam tube, smooth 90° bend", hint: "Ø25, R 60 bend; light does not follow a bend — it is caught on the wall",
+    make: () => ({ kind: "beam_tube", inner_diameter_mm: 25, wall_mm: 2, segments: [{ type: "straight", length_mm: 100 }, { type: "bend", radius_mm: 60, angle_deg: 90, toward_deg: 0 }, { type: "straight", length_mm: 100 }] }),
+  },
+  {
     category: "Stops & detection", label: "Camera / screen", hint: "10 × 10 mm, 256²",
     make: () => ({ kind: "detector", width_mm: 10, height_mm: 10, nx: 256, ny: 256, transparent: false }),
   },
@@ -197,6 +209,7 @@ export const KIND_LABEL: Record<string, string> = {
   polarizer: "Polariser",
   aperture: "Aperture",
   beam_dump: "Beam dump",
+  beam_tube: "Beam tube",
   detector: "Detector",
   assembly: "Imported part",
   beam_displacer: "Beam displacer",

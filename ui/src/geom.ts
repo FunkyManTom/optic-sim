@@ -203,6 +203,32 @@ function outlineRaw(e: Element): Poly[] {
         { pts: [[h, -0.5], [o, -0.5], [o, 0.5], [h, 0.5]], role: "absorber", closed: true },
       ];
     }
+    case "beam_tube": {
+      // top view (local x–z): the two wall bands either side of the projected centreline
+      const ri = e.inner_diameter_mm / 2, ro = ri + e.wall_mm;
+      const st = tubeStations(e.segments, 3);
+      const out: Poly[] = [];
+      for (const side of [1, -1]) {
+        const inner: [number, number][] = [], outer: [number, number][] = [];
+        let n2: [number, number] = [1, 0];
+        const nrm = (t: V3): [number, number] | null => { const l = Math.hypot(t[0], t[2]); return l > 1e-6 ? [t[2] / l, -t[0] / l] : null; };
+        st.forEach((p) => {
+          n2 = nrm(p.t) ?? n2;
+          let k = 1;
+          let n: [number, number] = n2;
+          const a = p.tIn && nrm(p.tIn);
+          if (a) {
+            // mitre joint: offset along the bisector, scaled to keep the wall thickness
+            const b = [a[0] + n2[0], a[1] + n2[1]], bl = Math.hypot(b[0], b[1]);
+            if (bl > 1e-6) { n = [b[0] / bl, b[1] / bl]; k = 1 / Math.max(0.2, n[0] * n2[0] + n[1] * n2[1]); }
+          }
+          inner.push([p.c[0] + side * k * ri * n[0], p.c[2] + side * k * ri * n[1]]);
+          outer.push([p.c[0] + side * k * ro * n[0], p.c[2] + side * k * ro * n[1]]);
+        });
+        out.push({ pts: [...inner, ...outer.reverse()], role: "absorber", closed: true });
+      }
+      return out;
+    }
     case "beam_displacer":
     case "nonlinear_crystal": {
       const w = e.width_mm / 2, l = e.length_mm / 2;
@@ -237,6 +263,7 @@ export function halfHeight(e: Element): number {
     case "grating": return e.height_mm / 2;
     case "aperture": return e.outer_mm / 2;
     case "beam_dump": return e.height_mm / 2;
+    case "beam_tube": return e.inner_diameter_mm / 2 + e.wall_mm;
     case "beam_displacer": return e.height_mm / 2;
     case "nonlinear_crystal": return e.height_mm / 2;
     case "detector": return e.height_mm / 2;
@@ -249,6 +276,94 @@ export function halfHeight(e: Element): number {
 
 export function isRound(e: Element): boolean {
   return ["lens", "doublet", "mirror", "waveplate", "polarizer", "assembly"].includes(e.kind) && !(e.kind === "lens" && e.cylindrical) && !(e.kind === "mirror" && (e.decenter_mm[0] !== 0 || e.decenter_mm[1] !== 0));
+}
+
+type TubeSeg = Extract<Element, { kind: "beam_tube" }>["segments"][number];
+export interface TubeStation { c: V3; t: V3; u: V3; v: V3; s: number; mitre?: V3; tIn?: V3 }
+
+const vadd = (a: V3, b: V3, k = 1): V3 => [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]];
+const vcross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vdot = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function vrot(x: V3, k: V3, a: number): V3 {
+  const s = Math.sin(a), c = Math.cos(a), kx = vcross(k, x), d = vdot(k, x) * (1 - c);
+  return [x[0] * c + kx[0] * s + k[0] * d, x[1] * c + kx[1] * s + k[1] * d, x[2] * c + kx[2] * s + k[2] * d];
+}
+
+/** Centreline of a beam tube with parallel-transported cross-section axes (mirrors
+ *  engine/src/tube.rs); bends are sampled every `stepDeg`. A mitred corner (radius 0) yields a
+ *  station with `mitre` = the joint-plane normal and `tIn` = the incoming direction. */
+export function tubeStations(segs: TubeSeg[], stepDeg = 3): TubeStation[] {
+  let st: TubeStation = { c: [0, 0, 0], t: [0, 0, 1], u: [1, 0, 0], v: [0, 1, 0], s: 0 };
+  const out = [st];
+  for (const g of segs) {
+    if (g.type === "straight") {
+      st = { c: vadd(st.c, st.t, g.length_mm), t: st.t, u: st.u, v: st.v, s: st.s + g.length_mm };
+      out.push(st);
+      continue;
+    }
+    const a = (g.toward_deg ?? 0) * D;
+    const n: V3 = vadd(vadd([0, 0, 0], st.u, Math.cos(a)), st.v, Math.sin(a));
+    const k = vcross(st.t, n);
+    const total = Math.abs(g.angle_deg) * D;
+    if (g.radius_mm === 0) {
+      const tIn = st.t, tOut = vrot(st.t, k, total);
+      const m0 = vadd(tIn, tOut), ml = Math.hypot(...m0);
+      const last = out[out.length - 1];
+      last.mitre = [m0[0] / ml, m0[1] / ml, m0[2] / ml];
+      last.tIn = tIn;
+      st = { c: st.c, t: tOut, u: vrot(st.u, k, total), v: vrot(st.v, k, total), s: st.s };
+      last.t = tOut; last.u = st.u; last.v = st.v;
+      continue;
+    }
+    const centre = vadd(st.c, n, g.radius_mm);
+    const steps = Math.max(2, Math.ceil(Math.abs(g.angle_deg) / stepDeg));
+    const s0 = st;
+    for (let i = 1; i <= steps; i++) {
+      const ang = (total * i) / steps;
+      st = { c: vadd(centre, vrot(vadd(s0.c, centre, -1), k, ang)), t: vrot(s0.t, k, ang), u: vrot(s0.u, k, ang), v: vrot(s0.v, k, ang), s: s0.s + g.radius_mm * ang };
+      out.push(st);
+    }
+  }
+  return out;
+}
+
+/** Closed wall mesh of a beam tube in element-local coordinates (display resolution). */
+export function tubeGeometry(e: Extract<Element, { kind: "beam_tube" }>, na = 48): { positions: Float32Array; indices: number[] } {
+  const ri = e.inner_diameter_mm / 2, ro = ri + e.wall_mm;
+  const st = tubeStations(e.segments, 3);
+  const pos: number[] = [];
+  const ring = (p: TubeStation, r: number) => {
+    for (let j = 0; j < na; j++) {
+      const a = (2 * Math.PI * j) / na;
+      let q = vadd(vadd(p.c, p.u, r * Math.cos(a)), p.v, r * Math.sin(a));
+      if (p.mitre) {
+        // slide along the outgoing generator onto the joint plane; the incoming generator of the
+        // same azimuth meets the plane at the same point (the mitre reflection equals the frame
+        // rotation on the cross-section), so one ring serves both legs
+        const d = vadd(q, p.c, -1);
+        q = vadd(q, p.t, -vdot(d, p.mitre) / vdot(p.t, p.mitre));
+      }
+      pos.push(q[0], q[1], q[2]);
+    }
+  };
+  st.forEach((p) => ring(p, ri));
+  st.forEach((p) => ring(p, ro));
+  const I = (k: number, j: number) => k * na + (j % na);
+  const O = (k: number, j: number) => (st.length + k) * na + (j % na);
+  const idx: number[] = [];
+  const quad = (a: number, b: number, c: number, d: number) => idx.push(a, b, c, a, c, d);
+  for (let k = 0; k + 1 < st.length; k++) {
+    for (let j = 0; j < na; j++) {
+      quad(I(k, j), I(k, j + 1), I(k + 1, j + 1), I(k + 1, j));
+      quad(O(k, j), O(k + 1, j), O(k + 1, j + 1), O(k, j + 1));
+    }
+  }
+  const L = st.length - 1;
+  for (let j = 0; j < na; j++) {
+    quad(I(0, j), O(0, j), O(0, j + 1), I(0, j + 1));
+    quad(I(L, j), I(L, j + 1), O(L, j + 1), O(L, j));
+  }
+  return { positions: new Float32Array(pos), indices: idx };
 }
 
 /** Approximate CIE-ish colour for a vacuum wavelength (nm). IR shows dark red, UV violet-grey. */

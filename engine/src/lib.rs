@@ -32,6 +32,7 @@ pub mod spectrum;
 pub mod thermal;
 pub mod thinfilm;
 pub mod trace;
+pub mod tube;
 pub mod wave;
 
 pub use results::{SimResult, simulate, simulate_cancellable};

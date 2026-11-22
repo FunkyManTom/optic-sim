@@ -30,13 +30,21 @@ cargo test --release -p engine
 * Add components from the left palette (click, or drag onto the table).
 * Table: drag to move (12.5 mm snap; Shift = 1 mm), blue handle rotates (7.5° snap), wheel zooms,
   drag empty space to pan. Keys: `R`/`Shift+R` ±15° (`Alt` 1°), arrows nudge, `Del`, `Ctrl+D`,
-  `Ctrl+Z`/`Ctrl+Y`.
+  `Ctrl+Z`/`Ctrl+Y`, `F` zooms to fit (also done automatically when a scene is loaded).
 * World frame: table X/Y, Z up, millimetres. Each element's dashed arrow is its local +z axis; light
   is expected to arrive travelling along it. Mirrors reflect light arriving that way, so a 90° fold of
   a beam travelling +X toward +Y is `yaw = −45°`.
 * Results: **Power budget** (where every watt ends up), **Detectors** (irradiance map, centroid,
   ISO 11146 beam radii, spectrum, Stokes, ghost orders), **Beam caustic** (w(s), waists, Rayleigh
   ranges, beam size on each surface), **Thermal** (beam dumps).
+* **Beam tubes (guards):** *Stops & detection → Beam tube*. A radially symmetric, perfectly
+  absorbing pipe (inner diameter, wall) built from straight sections, smooth circular bends and
+  mitred corners (bend radius 0). The path starts at the element position along its axis; a bend's
+  *toward* angle is 0° = sideways (local +x), 90° = up. Light does not follow a bend: it strikes the
+  wall. For a folded guard, use a mitred corner. The inspector shows each corner's world position
+  and the fold-mirror yaw and pitch that turn the beam into the next leg. Safety → Beam tubes
+  reports the power on each tube's wall, where along the tube it lands (arc length s from the
+  entrance), the peak wall irradiance and a W/mm profile. Any wall strike also raises a warning.
 * **Wave optics:** for laser sources every significant beam path that reaches a detector is
   propagated as a coherent field. The Detectors tab toggles between **Rays** (incoherent) and
   **Wave** (interference and diffraction). Settings → Wave optics sets the grid size, number of
@@ -84,6 +92,58 @@ cargo test --release -p engine
   array, using the same schema as `engine/src/material.rs` (Sellmeier, Cauchy, tabulated n/k,
   internal transmittance, thermal data).
 
+## Performance
+
+**Stress test.** *Examples → Stress test: full optical table* is a 1.4 × 1.1 m table with 48
+elements and six experiments:
+* a Q-switched Nd:YAG line with an attenuator, Galilean expander, a guarded mitred periscope,
+  SHG with dichroic separation, and a pick-off;
+* a Michelson interferometer;
+* an Hg prism spectrometer;
+* a 405 nm grating line;
+* white-light polarisation optics with a calcite displacer;
+* a guarded HeNe alignment beam.
+
+The command-line benchmark prints wall time per phase, the power balance and the warnings:
+
+```
+cargo run --release -p engine --example bench -- scene.json [rays] [repeats] [threads]
+```
+
+The stress scene's JSON is the example's export (Save).
+
+Timings on a Ryzen 7 7700X (8 cores / 16 threads), 100 k rays per source:
+
+| Settings | Total | Trace | Wave optics | Segments |
+|---|---|---|---|---|
+| All defaults (no roulette, wave optics on every detector) | 15.2 s | 8.0 s | 7.0 s | 106 M |
+| As shipped in the example (roulette 10⁻⁴, wave optics on 2 detectors) | 6.6 s | 5.0 s | 1.2 s | 60 M |
+
+All detector powers agree between the two rows within 0.9 %. Threads scale 9× from 1 to 16.
+
+What makes a large table slow, and what to do about it:
+* **Ghost branching (split mode).** Every partially reflecting surface doubles the ray tree, so
+  the number of faint multi-bounce ghosts grows combinatorially; the Michelson alone makes
+  ~370 segments per launched ray. Settings → *Roulette below* (e.g. 10⁻⁴) continues branches
+  weaker than that fraction by Russian roulette instead of tracing them all. Results stay
+  unbiased; the power redistributed by roulette is listed in the power budget and averages to
+  zero. AR-coat optics where the real ones are coated: it is both more realistic and faster.
+* **Wave optics** propagates every laser path that reaches any detector, each with up to 12
+  coherence realisations. Untick *Wave optics* on detectors that only need ray results (power
+  meters, profilers, white-light cameras).
+* **Element count.** Each ray segment tests every element's bounding sphere. The cost per
+  segment grows from 78 ns (48 elements) to 124 ns (96) and 162 ns (192).
+* The SHG / SFG solver runs its pulse slices and M² realisations in parallel (≈ 0.4 s per
+  crystal at the default 128² grid).
+* Hover the stats line under the results to see the time spent in each phase.
+
+**Stray light found by the stress test.** Building the table exposed exactly the problems a
+busy real table has. The simulator reports them as tube-wall and absorber warnings:
+* an over-filled, edge-on prism in the spectrometer sent half its light across the table;
+* the prism's ~13 % front-face reflection hit the Nd:YAG guard tube until it was blocked;
+* the grating's ±3/±4 orders reached a guard tube on the far side of the table;
+* an HR mirror's residual transmission lands on the elbow wall behind it.
+
 ## Physics model
 
 | Aspect | Model |
@@ -100,6 +160,7 @@ cargo test --release -p engine
 | Beam caustic | Chief ray along the dominant path plus 8 parabasal rays give the 4×4 ray-transfer matrix through tilted/curved surfaces; Wigner second-moment matrix V' = M V Mᵀ (ISO 11146) |
 | Waveplates | Uniaxial retardance with the angle-dependent extraordinary index |
 | Gratings | Vector grating equation (conical diffraction included); scalar efficiency models (blazed, sinusoidal) or a fixed table |
+| Beam tubes | Closed triangle mesh of the true wall (bore, skin, end faces), tessellated to ≤ 2 µm sagitta; perfect absorber; wall hits mapped to exact (s, φ) cylinder/torus coordinates, so irradiance uses the true area element |
 | Beam dumps | Perfect absorbers; lumped thermal model (convection + radiation, RK4 transient) plus a Gaussian-spot local temperature rise |
 | Wave optics | Physical-optics propagation along each beam path from the ray tree: angular spectrum / Fresnel transforms with an aberration-aware pilot beam; elements mapped by tracing one ray per field sample through the exact 3D surfaces (polarisation Jones matrix, OPL phase, energy-conserving resampling); hard-edge masks for apertures; coherent vector sum over paths at detectors; wavelength quantile sampling (temporal coherence) and tilted-Gaussian realisations (Gaussian-Schell beams, M² > 1) |
 | Imported parts | Zemax STANDARD/EVENASPH prescriptions; STEP mounts as BVH-accelerated triangle-mesh absorbers |
@@ -136,6 +197,12 @@ fluence and √τ scaling, B-integral and thermal-lens formulas; BBO type I phas
 and Manley–Rowe; calcite displacer offset (L·tan ρ) and o-ray pass-through with full power; an
 SHG → THG cascade with closed energy accounting; optimiser convergence on a Galilean expander,
 with the result obeying θ·w₀ = M²λ/π; tolerance statistics.
+
+Beam tubes (engine/tests/tube.rs): exact bend geometry and arc length; watertight mesh for mitres
+in any direction; no loss in a straight tube. A beam running into a smooth bend lands at the
+analytic arc length, with peak wall irradiance I₀·cos θᵢ (within 1 %). A mitred elbow with a fold
+mirror at the reported pose passes the full power. Without the mirror, the beam stops square on
+the far wall at I₀.
 
 ### Test fixtures (not in the repository)
 
@@ -192,6 +259,12 @@ These are the known places where the model is approximate or incomplete:
     stress-optic terms, BBO/KDP have no thermal data, and KDP has no n₂ (no B-integral inside it).
 13. **Optimiser** is local (Nelder–Mead): give sensible bounds and a reasonable start. Detector
     goals carry ray-sampling noise, so use enough rays.
+14. **Beam tubes** are ideal absorbers: they have no wall reflectance or scatter and no thermal
+    model. Wall irradiance is for average power, from Monte Carlo bins (Δs × 2.5°), so beams not
+    much larger than a bin (≈0.5 mm) read up to ~10 % low. Wave-optics paths end at the wall.
+15. **Large scenes:** element culling is linear in the number of elements (no acceleration
+    structure across elements yet), and results are sent uncompressed (≈7–11 MB JSON for the
+    stress table).
 
 STEP tessellation uses [occt-import-js](https://github.com/kovacsv/occt-import-js) (OpenCascade,
 LGPL-2.1), loaded only when a STEP file is imported.

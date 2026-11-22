@@ -15,6 +15,8 @@ interface Props {
   causticMag: number;
   showGhosts: boolean;
   dropPreset: (x: number, y: number) => void;
+  /** Changing this number zooms the view to fit all elements. */
+  fitKey?: number;
 }
 
 type View = { cx: number; cy: number; scale: number }; // world mm at canvas centre, px per mm
@@ -44,6 +46,31 @@ export default function TableView(p: Props) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // zoom to fit all elements (on load of an example / file, or the F key)
+  // the fit is repeated on canvas resizes until the user pans or zooms
+  const lastFit = useRef<number | undefined>(undefined);
+  const userMoved = useRef(false);
+  useEffect(() => {
+    if (p.fitKey === undefined || size[0] < 50) return;
+    if (p.fitKey === lastFit.current && userMoved.current) return;
+    if (p.fitKey !== lastFit.current) userMoved.current = false;
+    lastFit.current = p.fitKey;
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const e of p.elements) {
+      if (!e.enabled) continue;
+      const r = rotation(e);
+      for (const q of outline(e)) for (const [x, z] of q.pts) {
+        const w = toWorld(e, [x, 0, z], r);
+        x0 = Math.min(x0, w[0]); x1 = Math.max(x1, w[0]); y0 = Math.min(y0, w[1]); y1 = Math.max(y1, w[1]);
+      }
+    }
+    if (!isFinite(x0)) return;
+    const pad = 30;
+    const scale = Math.min(2000, Math.max(0.05, Math.min(size[0] / (x1 - x0 + 2 * pad), size[1] / (y1 - y0 + 2 * pad))));
+    setView({ cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, scale });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [p.fitKey, size]);
 
   const toScreen = (x: number, y: number, v = view): [number, number] => [size[0] / 2 + (x - v.cx) * v.scale, size[1] / 2 - (y - v.cy) * v.scale];
   const toWorldXY = (sx: number, sy: number, v = view): [number, number] => [v.cx + (sx - size[0] / 2) / v.scale, v.cy - (sy - size[1] / 2) / v.scale];
@@ -198,7 +225,9 @@ export default function TableView(p: Props) {
       }
     }
 
-    // elements
+    // elements; labels that would overlap an already drawn one are skipped (dense tables)
+    const placed: [number, number, number, number][] = [];
+    const free = (x: number, y: number, w: number) => !placed.some(([a, b, c, d]) => x < c && x + w > a && y - 11 < d && y + 3 > b);
     for (const e of p.elements) {
       const r = rotation(e);
       const sel = e.id === p.selected;
@@ -229,7 +258,12 @@ export default function TableView(p: Props) {
       g.font = "11px system-ui, sans-serif";
       const lab = toWorld(e, [0, 0, 0], r);
       const [lx, ly] = toScreen(lab[0], lab[1]);
-      g.fillText(e.name, lx + 8, ly + 18);
+      const tw = g.measureText(e.name).width;
+      const spot = [[lx + 8, ly + 18], [lx + 8, ly - 8], [lx - tw - 8, ly + 18], [lx - tw - 8, ly - 8]].find(([x, y]) => free(x, y, tw)) ?? (sel ? [lx + 8, ly + 18] : null);
+      if (spot) {
+        g.fillText(e.name, spot[0], spot[1]);
+        placed.push([spot[0], spot[1] - 11, spot[0] + tw, spot[1] + 3]);
+      }
       if (sel) {
         const [hx, hy] = rotHandle(e);
         const [shx, shy] = toScreen(hx, hy);
@@ -277,6 +311,7 @@ export default function TableView(p: Props) {
     } else {
       if (ev.button === 0) p.onSelect(null);
       drag.current = { mode: "pan", sx, sy, v0: view };
+      userMoved.current = true;
     }
   };
   const onMove = (ev: React.PointerEvent) => {
@@ -307,6 +342,7 @@ export default function TableView(p: Props) {
     const rect = canvasRef.current!.getBoundingClientRect();
     const sx = ev.clientX - rect.left, sy = ev.clientY - rect.top;
     const [wx, wy] = toWorldXY(sx, sy);
+    userMoved.current = true;
     const f = Math.exp(-ev.deltaY * 0.0015);
     const scale = Math.min(2000, Math.max(0.05, view.scale * f));
     // keep the point under the cursor fixed

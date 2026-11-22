@@ -159,6 +159,16 @@ pub struct DetectorDef {
     pub height: f64,
     pub nx: usize,
     pub ny: usize,
+    pub wave: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TubeDef {
+    pub scene_index: usize,
+    pub id: String,
+    pub pieces: Vec<crate::tube::Piece>,
+    pub length_mm: f64,
+    pub inner_r: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +193,7 @@ pub struct World {
     pub detectors: Vec<DetectorDef>,
     pub dumps: Vec<DumpDef>,
     pub meshes: Vec<MeshInst>,
+    pub tubes: Vec<TubeDef>,
     /// scene element index → index into `elements`
     pub elem_of: Vec<Option<usize>>,
     /// Frequency-conversion results (depletion of the fundamentals).
@@ -241,6 +252,7 @@ pub fn build(scene: &Scene) -> Result<World, String> {
             detectors: vec![],
             dumps: vec![],
             meshes: vec![],
+            tubes: vec![],
             elem_of: vec![None; scene.elements.len()],
             conversions: vec![],
             warnings: vec![],
@@ -620,6 +632,17 @@ impl<'a> Builder<'a> {
                 });
                 radius = (width_mm.powi(2) + height_mm.powi(2) + depth_mm.powi(2)).sqrt();
             }
+            ElementKind::BeamTube { inner_diameter_mm, wall_mm, segments, tolerance_mm } => {
+                crate::tube::validate(*inner_diameter_mm, *wall_mm, segments)?;
+                let ro = inner_diameter_mm / 2.0 + wall_mm;
+                let tris = crate::tube::triangles(*inner_diameter_mm, *wall_mm, segments, *tolerance_mm);
+                let mesh = Mesh::from_tris("wall", tris)?;
+                radius = mesh.center.norm() + mesh.radius;
+                self.world.meshes.push(MeshInst { elem: idx, frame, mesh: std::sync::Arc::new(mesh) });
+                mesh_ids.push(self.world.meshes.len() - 1);
+                let stations = crate::tube::stations(segments, ro, *tolerance_mm);
+                self.world.tubes.push(TubeDef { scene_index: idx, id: e.id.clone(), length_mm: stations.last().unwrap().s, pieces: crate::tube::pieces(segments), inner_r: inner_diameter_mm / 2.0 });
+            }
             ElementKind::Assembly { surfaces, meshes, .. } => {
                 if surfaces.is_empty() && meshes.is_empty() {
                     return Err("imported part has neither optical surfaces nor meshes".into());
@@ -634,9 +657,9 @@ impl<'a> Builder<'a> {
                     mesh_ids.push(self.world.meshes.len() - 1);
                 }
             }
-            ElementKind::Detector { width_mm, height_mm, nx, ny, transparent } => {
+            ElementKind::Detector { width_mm, height_mm, nx, ny, transparent, wave } => {
                 let det = self.world.detectors.len();
-                self.world.detectors.push(DetectorDef { scene_index: idx, id: e.id.clone(), frame, width: *width_mm, height: *height_mm, nx: (*nx).clamp(1, 2048), ny: (*ny).clamp(1, 2048) });
+                self.world.detectors.push(DetectorDef { scene_index: idx, id: e.id.clone(), frame, width: *width_mm, height: *height_mm, nx: (*nx).clamp(1, 2048), ny: (*ny).clamp(1, 2048), wave: *wave });
                 self.push_surface(Surface {
                     elem: idx,
                     frame,
@@ -936,7 +959,7 @@ pub fn coating_curve(scene_materials: &[Material], ambient: &str, coating: &Coat
     let b = Builder {
         scene: &scene,
         mats,
-        world: World { media: vec![Medium { mat: amb.clone(), owner: None, optic_axis: None, double_refraction: false }], surfaces: vec![], elements: vec![], sources: vec![], detectors: vec![], dumps: vec![], meshes: vec![], elem_of: vec![], conversions: vec![], warnings: vec![] },
+        world: World { media: vec![Medium { mat: amb.clone(), owner: None, optic_axis: None, double_refraction: false }], surfaces: vec![], elements: vec![], sources: vec![], detectors: vec![], dumps: vec![], meshes: vec![], tubes: vec![], elem_of: vec![], conversions: vec![], warnings: vec![] },
     };
     let rc = b.coating(coating, true)?;
     let sub = b.mat(substrate)?;

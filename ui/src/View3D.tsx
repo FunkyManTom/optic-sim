@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import type { Element, SimResult } from "./types";
-import { halfHeight, isRound, outline, rotation, wavelengthRGB } from "./geom";
+import { halfHeight, isRound, outline, rotation, tubeGeometry, wavelengthRGB } from "./geom";
 
 interface Props {
   elements: Element[];
@@ -20,6 +20,7 @@ const MATS: Record<string, () => THREE.Material> = {
   detector: () => new THREE.MeshStandardMaterial({ color: 0x2f9e5f, roughness: 0.6 }),
   line: () => new THREE.MeshStandardMaterial({ color: 0x2f9e5f, transparent: true, opacity: 0.25, side: THREE.DoubleSide, depthWrite: false }),
   source: () => new THREE.MeshStandardMaterial({ color: 0xf0a040, roughness: 0.5 }),
+  tube: () => new THREE.MeshStandardMaterial({ color: 0x3a3f4a, roughness: 0.45, metalness: 0.5, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false }),
   mount: () => new THREE.MeshStandardMaterial({ color: 0x2a2a30, roughness: 0.55, metalness: 0.3 }),
 };
 
@@ -36,7 +37,29 @@ function elementObject(e: Element): THREE.Object3D {
       group.add(new THREE.Mesh(geo, mat));
     }
   }
-  const polys = outline(e).filter((p) => p.closed && p.role !== "mount" && !(e.kind === "assembly" && p.role === "line"));
+  if (e.kind === "aperture") {
+    // square plate in the local x–y plane with the real opening (round iris or rectangular slit)
+    const o = e.outer_mm / 2, t = 1;
+    const plate = new THREE.Shape([new THREE.Vector2(-o, -o), new THREE.Vector2(o, -o), new THREE.Vector2(o, o), new THREE.Vector2(-o, o)]);
+    const hole = new THREE.Path();
+    if (e.hole.type === "circle") hole.absarc(0, 0, e.hole.diameter_mm / 2, 0, 2 * Math.PI, true);
+    else {
+      const w = e.hole.width_mm / 2, h = e.hole.height_mm / 2;
+      hole.moveTo(-w, -h); hole.lineTo(-w, h); hole.lineTo(w, h); hole.lineTo(w, -h); hole.closePath();
+    }
+    plate.holes.push(hole);
+    const geo = new THREE.ExtrudeGeometry(plate, { depth: t, bevelEnabled: false, curveSegments: 64 });
+    geo.translate(0, 0, -t / 2);
+    group.add(new THREE.Mesh(geo, MATS.absorber()));
+  } else if (e.kind === "beam_tube") {
+    const g = tubeGeometry(e);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(g.positions, 3));
+    geo.setIndex(g.indices);
+    geo.computeVertexNormals();
+    group.add(new THREE.Mesh(geo, MATS.tube()));
+  }
+  const polys = (e.kind === "aperture" || e.kind === "beam_tube" ? [] : outline(e)).filter((p) => p.closed && p.role !== "mount" && !(e.kind === "assembly" && p.role === "line"));
   for (const poly of polys) {
     let geo: THREE.BufferGeometry;
     if (isRound(e)) {

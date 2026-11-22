@@ -1565,6 +1565,8 @@ pub fn run(world: &World, scene: &Scene, escape_len: f64, cancel: &(dyn Fn() -> 
                 Path { steps, power: p, opl_at_det: opl, descr }
             })
             .collect();
+        // only paths that reach a detector with wave optics enabled
+        paths.retain(|p| p.steps.iter().any(|s| matches!(s, PStep::Probe { det, .. } | PStep::Detector { det, .. } if world.detectors[*det].wave)));
         paths.sort_by(|a, b| b.power.partial_cmp(&a.power).unwrap());
         if paths.len() > ws.max_paths {
             report.warnings.push(format!("{}: {} beam paths found, only the {} strongest are propagated coherently", src.id, paths.len(), ws.max_paths));

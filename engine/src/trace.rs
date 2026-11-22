@@ -56,14 +56,51 @@ pub struct Acc {
     /// Absorber-surface hit moments in element-local coords: Σp, Σpx, Σpy, Σpx², Σpy²
     pub abs_mom: Vec<[f64; 5]>,
     pub dets: Vec<DetAcc>,
+    /// Wall strikes per beam tube (same order as `World::tubes`).
+    pub tubes: Vec<TubeAcc>,
     pub escaped: f64,
     pub threshold: f64,
+    /// Net power removed by Russian roulette (killed − boost); zero on average.
+    pub roulette: f64,
     pub max_depth: f64,
     pub medium_mismatch: u64,
     pub rays: u64,
     pub segments_traced: u64,
     pub segs: Vec<Segment>,
     pub launched: Vec<f64>,
+}
+
+/// Wall-loading map of a beam tube: bins in (arc length s, azimuth φ) holding Σ P/(r·stretch),
+/// so that dividing by Δs·Δφ gives irradiance on the wall.
+#[derive(Clone, Debug)]
+pub struct TubeAcc {
+    pub grid: Vec<f64>,
+    /// Power per arc-length bin (W).
+    pub line: Vec<f64>,
+    pub ns: usize,
+    pub bin_mm: f64,
+    pub power: f64,
+    pub s_range: [f64; 2],
+}
+
+pub const TUBE_PHI_BINS: usize = 144;
+
+impl TubeAcc {
+    pub fn new(length_mm: f64) -> TubeAcc {
+        let bin_mm = (length_mm / 600.0).max(0.2);
+        let ns = ((length_mm / bin_mm).ceil() as usize).max(1);
+        TubeAcc { grid: vec![0.0; ns * TUBE_PHI_BINS], line: vec![0.0; ns], ns, bin_mm, power: 0.0, s_range: [f64::MAX, f64::MIN] }
+    }
+    pub fn add(&mut self, st: &[crate::tube::Piece], p_local: Vec3, power: f64) {
+        let (s, phi, r, stretch) = crate::tube::locate(st, p_local);
+        let i = ((s.max(0.0) / self.bin_mm) as usize).min(self.ns - 1);
+        let j = ((phi / (2.0 * std::f64::consts::PI) * TUBE_PHI_BINS as f64) as usize).min(TUBE_PHI_BINS - 1);
+        self.grid[i * TUBE_PHI_BINS + j] += power / (r.max(1e-9) * stretch);
+        self.line[i] += power;
+        self.power += power;
+        let s = s.clamp(0.0, self.ns as f64 * self.bin_mm);
+        self.s_range = [self.s_range[0].min(s), self.s_range[1].max(s)];
+    }
 }
 
 impl Acc {
@@ -87,8 +124,10 @@ impl Acc {
                     by_source: vec![0.0; n_sources],
                 })
                 .collect(),
+            tubes: world.tubes.iter().map(|t| TubeAcc::new(t.length_mm)).collect(),
             escaped: 0.0,
             threshold: 0.0,
+            roulette: 0.0,
             max_depth: 0.0,
             medium_mismatch: 0,
             rays: 0,
@@ -115,8 +154,15 @@ impl Acc {
             add(&mut d.stokes, &e.stokes);
             add(&mut d.by_source, &e.by_source);
         }
+        for (a, b) in self.tubes.iter_mut().zip(&o.tubes) {
+            add(&mut a.grid, &b.grid);
+            add(&mut a.line, &b.line);
+            a.power += b.power;
+            a.s_range = [a.s_range[0].min(b.s_range[0]), a.s_range[1].max(b.s_range[1])];
+        }
         self.escaped += o.escaped;
         self.threshold += o.threshold;
+        self.roulette += o.roulette;
         self.max_depth += o.max_depth;
         self.medium_mismatch += o.medium_mismatch;
         self.rays += o.rays;
@@ -131,6 +177,7 @@ pub struct TraceCtx<'a> {
     pub world: &'a World,
     pub mode: TraceMode,
     pub min_rel: f64,
+    pub roulette_rel: f64,
     pub max_depth: u32,
     pub wl_lo_um: f64,
     pub wl_hi_um: f64,
@@ -294,6 +341,49 @@ pub fn bessel_j(m: i32, x: f64) -> f64 {
     s / n as f64
 }
 
+/// J_0(x) … J_mmax(x) at once by Miller's backward recurrence, normalised with
+/// J_0 + 2 Σ J_2k = 1 (accurate to ~1e-15; replaces mmax+1 quadratures on the hot path).
+pub fn bessel_j_all(mmax: usize, x: f64) -> Vec<f64> {
+    let mut out = vec![0.0; mmax + 1];
+    if x == 0.0 {
+        out[0] = 1.0;
+        return out;
+    }
+    let ax = x.abs();
+    let mut start = mmax.max(ax as usize) + 20 + (ax.sqrt() * 10.0) as usize;
+    start += start % 2; // even
+    let (mut fp, mut f) = (0.0f64, 1e-30f64); // f_{k+1}, f_k
+    let mut norm = 0.0;
+    for k in (0..=start).rev() {
+        if k <= mmax {
+            out[k] = f;
+        }
+        if k % 2 == 0 {
+            norm += if k == 0 { f } else { 2.0 * f };
+        }
+        if k == 0 {
+            break;
+        }
+        let fm = 2.0 * k as f64 / ax * f - fp; // f_{k−1}
+        fp = f;
+        f = fm;
+        if f.abs() > 1e250 {
+            // rescale to avoid overflow
+            out.iter_mut().for_each(|v| *v *= 1e-250);
+            norm *= 1e-250;
+            fp *= 1e-250;
+            f *= 1e-250;
+        }
+    }
+    for (m, v) in out.iter_mut().enumerate() {
+        *v /= norm;
+        if x < 0.0 && m % 2 == 1 {
+            *v = -*v;
+        }
+    }
+    out
+}
+
 fn sinc(x: f64) -> f64 {
     if x.abs() < 1e-12 { 1.0 } else { (PI * x).sin() / (PI * x) }
 }
@@ -311,7 +401,8 @@ pub fn grating_orders(world: &World, ray: &Ray, lines_per_mm: f64, reflective: b
         GratingEff::Table(o) => (o.clone(), true),
         GratingEff::Sinusoidal { depth_um, max_order, n_sub } => {
             let phi = if reflective { 2.0 * PI * depth_um * cos_i / ray.wl } else { PI * (n_sub.index(ray.wl).re - 1.0) * depth_um / ray.wl };
-            ((-max_order..=*max_order).map(|m| (m, bessel_j(m, phi).powi(2))).collect(), false)
+            let j = bessel_j_all(max_order.unsigned_abs() as usize, phi);
+            ((-max_order..=*max_order).map(|m| (m, j[m.unsigned_abs() as usize].powi(2))).collect(), false)
         }
         GratingEff::Blazed { blaze_um, max_order } => ((-max_order..=*max_order).map(|m| (m, sinc(m as f64 - blaze_um / ray.wl).powi(2))).collect(), false),
     };
@@ -385,12 +476,23 @@ impl<'a> TraceCtx<'a> {
         a.stokes[3] += p * 2.0 * cross.im / n;
     }
 
-    fn push(&self, stack: &mut Vec<Ray>, acc: &mut Acc, r: Ray) {
+    fn push(&self, stack: &mut Vec<Ray>, acc: &mut Acc, rng: &mut Rng, mut r: Ray) {
         if r.power < self.min_rel * r.launch_power {
             acc.threshold += r.power;
-        } else {
-            stack.push(r);
+            return;
         }
+        let cut = self.roulette_rel * r.launch_power;
+        if matches!(self.mode, TraceMode::Split) && r.power < cut {
+            // Russian roulette: survive with probability P/cut carrying `cut` (unbiased)
+            if rng.uniform() * cut < r.power {
+                acc.roulette += r.power - cut;
+                r.power = cut;
+            } else {
+                acc.roulette += r.power;
+                return;
+            }
+        }
+        stack.push(r);
     }
 
     /// Trace one launched ray and all of its descendants.
@@ -427,6 +529,9 @@ impl<'a> TraceCtx<'a> {
                 }
                 ray.power *= keep;
                 acc.absorbed[m.elem] += ray.power;
+                if let Some(ti) = w.tubes.iter().position(|t| t.scene_index == m.elem) {
+                    acc.tubes[ti].add(&w.tubes[ti].pieces, m.frame.to_local_point(p_world), ray.power);
+                }
                 continue;
             }
             let surf = &w.surfaces[hit.surf];
@@ -488,7 +593,7 @@ impl<'a> TraceCtx<'a> {
                     r.e = e2.normalized();
                     r.depth += 1;
                     if pt > 0.0 {
-                        self.push(stack, acc, r);
+                        self.push(stack, acc, rng, r);
                     }
                 }
                 SurfKind::Grating { lines_per_mm, reflective, eff, scale } => {
@@ -518,7 +623,7 @@ impl<'a> TraceCtx<'a> {
                         TraceMode::Split => {
                             for (dir, e, _) in &orders {
                                 let r = mk(*dir, ray.power * e, *e);
-                                self.push(stack, acc, r);
+                                self.push(stack, acc, rng, r);
                             }
                         }
                         TraceMode::MonteCarlo => {
@@ -536,7 +641,7 @@ impl<'a> TraceCtx<'a> {
                             match chosen {
                                 Some((dir, e)) => {
                                     let r = mk(dir, ray.power, e);
-                                    self.push(stack, acc, r);
+                                    self.push(stack, acc, rng, r);
                                 }
                                 None => acc.absorbed[surf.elem] += ray.power,
                             }
@@ -563,7 +668,7 @@ impl<'a> TraceCtx<'a> {
                             for mut k in kids {
                                 deplete(&mut k, acc);
                                 if k.power > 0.0 {
-                                    self.push(stack, acc, k);
+                                    self.push(stack, acc, rng, k);
                                 }
                             }
                         }
@@ -582,7 +687,7 @@ impl<'a> TraceCtx<'a> {
                                 Some(mut r) => {
                                     r.power = ray.power;
                                     deplete(&mut r, acc);
-                                    self.push(stack, acc, r);
+                                    self.push(stack, acc, rng, r);
                                 }
                                 None => {
                                     let _ = tot;
@@ -645,6 +750,7 @@ pub fn run_cancellable(world: &World, scene: &Scene, cancel: &(dyn Fn() -> bool 
         world,
         mode: st.mode.clone(),
         min_rel: st.min_relative_power,
+        roulette_rel: st.roulette_relative_power,
         max_depth: st.max_depth,
         wl_lo_um: lo * 1e-3,
         wl_hi_um: hi * 1e-3,
@@ -683,4 +789,18 @@ pub fn run_cancellable(world: &World, scene: &Scene, cancel: &(dyn Fn() -> bool 
             },
         )
         .reduce(|| Acc::new(n_elems, world, n_sources), |a, b| a.merge(b))
+}
+
+#[cfg(test)]
+mod bessel_tests {
+    #[test]
+    fn miller_matches_quadrature() {
+        for &x in &[1e-6, 0.3, 1.0, 2.1, 5.0, 12.5, 30.0, -3.7] {
+            let all = super::bessel_j_all(12, x);
+            for m in 0..=12 {
+                let q = super::bessel_j(m as i32, x);
+                assert!((all[m] - q).abs() < 1e-12, "J_{m}({x}): {} vs {}", all[m], q);
+            }
+        }
+    }
 }

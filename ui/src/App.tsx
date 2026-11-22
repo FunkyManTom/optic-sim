@@ -49,6 +49,7 @@ export default function App() {
   const [snap, setSnap] = useState(true);
   const [cat, setCat] = useState<Catalog>({ optical: [], thermal: [] });
   const [dragging, setDragging] = useState(false);
+  const [fitKey, setFitKey] = useState(1);
   const [showSettings, setShowSettings] = useState(false);
   const [designOpen, setDesignOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -182,6 +183,7 @@ export default function App() {
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") { ev.preventDefault(); ev.shiftKey ? redo() : undo(); return; }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "y") { ev.preventDefault(); redo(); return; }
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "d") { ev.preventDefault(); duplicate(); return; }
+      if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === "f") { ev.preventDefault(); setFitKey((k) => k + 1); return; }
       if (!sel) return;
       if (ev.key === "Delete" || ev.key === "Backspace") { removeSel(); return; }
       const step = ev.shiftKey ? 10 : 1;
@@ -200,7 +202,7 @@ export default function App() {
     a.download = "optic-setup.json";
     a.click();
   };
-  const load = (f: File) => f.text().then((t) => { commit(fromJson<Scene>(t)); setSelected(null); }).catch((e) => setError(String(e)));
+  const load = (f: File) => f.text().then((t) => { commit(fromJson<Scene>(t)); setSelected(null); setFitKey((k) => k + 1); }).catch((e) => setError(String(e)));
 
   const selEl = scene.elements.find((e) => e.id === selected) ?? null;
   const st = scene.settings;
@@ -212,7 +214,7 @@ export default function App() {
     <div className="app">
       <header>
         <b className="brand">Optic Sim</b>
-        <select value="" onChange={(e) => { const ex = EXAMPLES[Number(e.target.value)]; if (ex) { commit(ex.make()); setSelected(null); } }}>
+        <select value="" onChange={(e) => { const ex = EXAMPLES[Number(e.target.value)]; if (ex) { commit(ex.make()); setSelected(null); setFitKey((k) => k + 1); } }}>
           <option value="">Examples…</option>
           {EXAMPLES.map((ex, i) => <option key={ex.name} value={i}>{ex.name}</option>)}
         </select>
@@ -229,6 +231,7 @@ export default function App() {
         <label><input type="checkbox" checked={showGhosts} onChange={(e) => setShowGhosts(e.target.checked)} /> ghosts</label>
         <label><input type="checkbox" checked={showCaustic} onChange={(e) => setShowCaustic(e.target.checked)} /> beam ×</label>
         <input className="tiny" type="number" min={1} max={1000} value={causticMag} onChange={(e) => setCausticMag(Math.max(1, Number(e.target.value)))} title="Beam-envelope magnification" />
+        <button onClick={() => setFitKey((k) => k + 1)} title="Zoom to fit all elements (F)">⤢ fit</button>
         <label><input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} /> snap</label>
         <span className="grow" />
         <button className={designOpen ? "on" : ""} onClick={() => setDesignOpen((v) => !v)} title="Optimisation and tolerancing">Design</button>
@@ -266,6 +269,7 @@ export default function App() {
           <Num label="Rays per source" value={st.rays_per_source} onChange={(v) => setSettings({ rays_per_source: Math.max(1, Math.round(v)) })} />
           <Sel label="Mode" value={st.mode} options={[["split", "Split (deterministic ghosts)"], ["monte_carlo", "Monte Carlo"]]} onChange={(v) => setSettings({ mode: v })} />
           <Num label="Min relative power" value={st.min_relative_power} onChange={(v) => setSettings({ min_relative_power: v })} />
+          <Num label="Roulette below" value={st.roulette_relative_power ?? 0} onChange={(v) => setSettings({ roulette_relative_power: Math.max(0, v) })} title="Split mode: branches weaker than this fraction of the launched ray continue by Russian roulette (unbiased, much faster for scenes with many partially reflecting surfaces; e.g. 1e-4). 0 = trace every branch." />
           <Num label="Max interactions" value={st.max_depth} onChange={(v) => setSettings({ max_depth: Math.round(v) })} />
           <Num label="Displayed rays / source" value={st.record_rays} onChange={(v) => setSettings({ record_rays: Math.round(v) })} />
           <Num label="Seed" value={st.seed} onChange={(v) => setSettings({ seed: Math.round(v) })} />
@@ -308,7 +312,7 @@ export default function App() {
           <div className="viewport">
             {view === "2d" ? (
               <TableView elements={scene.elements} result={result} selected={selected} onSelect={setSelected} onChange={updateEl}
-                snap={snap} showRays={showRays} showCaustic={showCaustic} causticMag={causticMag} showGhosts={showGhosts}
+                snap={snap} showRays={showRays} showCaustic={showCaustic} causticMag={causticMag} showGhosts={showGhosts} fitKey={fitKey}
                 dropPreset={(x, y) => {
                   const p = dragPreset.current;
                   dragPreset.current = null;
@@ -338,7 +342,7 @@ export default function App() {
             <div className="pad muted">
               <p>Select an element to edit it, or add one from the left (click, or drag onto the table).</p>
               <p><b>Table:</b> drag to move (snaps to 12.5 mm; hold Shift for 1 mm), blue handle rotates (7.5° snap), wheel zooms, drag empty space to pan.</p>
-              <p><b>Keys:</b> R / Shift+R rotate ±15° (Alt: 1°), arrows nudge 1 mm (Shift: 10), Del removes, Ctrl+D duplicates, Ctrl+Z / Y undo / redo.</p>
+              <p><b>Keys:</b> R / Shift+R rotate ±15° (Alt: 1°), arrows nudge 1 mm (Shift: 10), Del removes, Ctrl+D duplicates, Ctrl+Z / Y undo / redo, F zooms to fit.</p>
               <p><b>Conventions:</b> table X/Y, Z up, mm. Each element's dashed arrow is its local +z axis; light is expected to arrive travelling along it. Mirrors reflect light arriving that way.</p>
             </div>
           )}
