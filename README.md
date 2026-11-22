@@ -137,6 +137,22 @@ and Manley–Rowe; calcite displacer offset (L·tan ρ) and o-ray pass-through w
 SHG → THG cascade with closed energy accounting; optimiser convergence on a Galilean expander,
 with the result obeying θ·w₀ = M²λ/π; tolerance statistics.
 
+### Test fixtures (not in the repository)
+
+Some import tests (`engine/tests/parts.rs`, `engine/tests/wave.rs`) use Thorlabs Zemax files,
+which are not redistributed here. Download them from the product pages and save them in
+`engine/tests/data/` under these names:
+
+| File | Product page |
+|---|---|
+| `LA1074-ML-Zemax-ZMX.zmx` | https://www.thorlabs.com/item/LA1074-ML |
+| `ASL2520-Zemax-ZMX.zmx` | https://www.thorlabs.com/item/ASL2520 |
+| `AX1220M-Zemax-ZMX.zmx` | https://www.thorlabs.com/item/AX1220M |
+| `ACA254-030-532-Zemax-ZMX.zmx` | https://www.thorlabs.com/item/ACA254-030-532 |
+| `MAP051919-A-Zemax-ZMX.zmx` | https://www.thorlabs.com/item/MAP051919-A |
+
+A test whose file is missing fails with the download link and the exact path to save it to.
+
 ### Current limitations
 
 These are the known places where the model is approximate or incomplete:

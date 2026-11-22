@@ -1,5 +1,7 @@
 //! Validation of wave optics, imports, mesh obstruction and breakdown warnings.
 
+mod common;
+
 use engine::material::find;
 use engine::scene::Scene;
 use serde_json::{Value, json};
@@ -162,7 +164,7 @@ fn temporal_coherence() {
 
 #[test]
 fn zmx_import_and_focus() {
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/LA1074-ML-Zemax-ZMX.zmx")).unwrap();
+    let bytes = common::zmx_fixture("LA1074-ML-Zemax-ZMX.zmx");
     let text = engine::import::decode_text(&bytes);
     let imp = engine::import::parse_zmx(&text, &[]).unwrap();
     assert_eq!(imp.part_number, "LA1074-ML");
@@ -264,7 +266,7 @@ fn keplerian_breakdown_warning() {
 #[test]
 fn aberrated_focus_converges_and_warns() {
     // f/1.6 Thorlabs LA1074 with a 2 mm beam: strong spherical aberration.
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/LA1074-ML-Zemax-ZMX.zmx")).unwrap();
+    let bytes = common::zmx_fixture("LA1074-ML-Zemax-ZMX.zmx");
     let imp = engine::import::parse_zmx(&engine::import::decode_text(&bytes), &[]).unwrap();
     let mut el = serde_json::to_value(&imp.kind).unwrap();
     el["id"] = json!("LA");

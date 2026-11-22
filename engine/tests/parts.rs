@@ -1,11 +1,13 @@
 //! Imported Thorlabs parts (Zemax prescriptions) checked against their design data.
 
+mod common;
+
 use engine::material::find;
 use engine::scene::{ElementKind, Scene};
 use serde_json::{Value, json};
 
 fn part(file: &str, id: &str, x: f64) -> (Value, engine::import::ZmxImport) {
-    let bytes = std::fs::read(format!("{}/tests/data/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let bytes = common::zmx_fixture(file);
     let imp = engine::import::parse_zmx(&engine::import::decode_text(&bytes), &[]).unwrap();
     let mut el = serde_json::to_value(&imp.kind).unwrap();
     el["id"] = json!(id);
