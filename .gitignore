@@ -1,0 +1,7 @@
+target/
+ui/node_modules/
+ui/dist/
+
+# vendor data (Thorlabs downloads, Zemax files) — kept local
+thorlabs/
+engine/tests/data/*.zmx
