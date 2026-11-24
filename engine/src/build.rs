@@ -31,6 +31,7 @@ pub enum ResolvedCoating {
     None,
     Layers(Vec<(Material, f64)>), // (material, thickness µm)
     Ideal { r: f64, a: f64 },
+    Tabulated(std::sync::Arc<crate::tabcoat::TabModel>),
 }
 
 impl ResolvedCoating {
@@ -72,6 +73,31 @@ impl ResolvedCoating {
                     big_rp: rr,
                     big_ts: tt,
                     big_tp: tt,
+                    cos_t: bare.cos_t,
+                }
+            }
+            ResolvedCoating::Tabulated(m) => {
+                // Bare interface for refraction geometry/TIR; measured magnitudes otherwise.
+                // The curves were measured in air: use the equivalent air angle n_in·sinθ_in
+                // (n·sinθ is invariant through a planar stack; n_air ≈ 1 within 3·10⁻⁴).
+                let bare = thinfilm::fresnel(n_in, n_out, cos_i, wl_um);
+                let tir = bare.big_ts == 0.0 && bare.big_tp == 0.0;
+                let sin_air = n_in.re * (1.0 - cos_i * cos_i).max(0.0).sqrt();
+                let (rs, rp, ts, tp) = if tir {
+                    (1.0, 1.0, 0.0, 0.0)
+                } else {
+                    let e = m.eval(wl_um * 1e3, sin_air);
+                    (e.r[0], e.r[1], e.t[0], e.t[1])
+                };
+                FresnelResult {
+                    rs: c(-rs.sqrt(), 0.0),
+                    rp: c(rp.sqrt(), 0.0),
+                    ts: c(if ts > 0.0 { 1.0 } else { 0.0 }, 0.0),
+                    tp: c(if tp > 0.0 { 1.0 } else { 0.0 }, 0.0),
+                    big_rs: rs,
+                    big_rp: rp,
+                    big_ts: ts,
+                    big_tp: tp,
                     cos_t: bare.cos_t,
                 }
             }
@@ -199,6 +225,8 @@ pub struct World {
     /// Frequency-conversion results (depletion of the fundamentals).
     pub conversions: Vec<crate::convert::Conversion>,
     pub warnings: Vec<String>,
+    /// Bounding-volume hierarchy over `elements` (built once at the end of `build`).
+    pub bvh: crate::bvh::Bvh,
 }
 
 impl World {
@@ -229,7 +257,207 @@ pub struct Builder<'a> {
     world: World,
 }
 
+/// Compact number for messages (scientific notation for very large or small values).
+fn num(v: f64) -> String {
+    if v != 0.0 && (v.abs() >= 1e6 || v.abs() < 1e-3) { format!("{v:.3e}") } else { format!("{v}") }
+}
+
+/// Physical-validity checks of one element (positive sizes, valid spectra and pulse data).
+/// Returning an error here is better than tracing degenerate geometry into NaN or a hang.
+fn validate_element(e: &ElementSpec) -> Result<(), String> {
+    // sizes: positive and below 10 km (larger values only overflow the geometry)
+    let pos = |name: &str, v: f64| if v.is_finite() && v > 0.0 && v <= 1e7 { Ok(()) } else { Err(format!("{name} must be > 0 and ≤ 1e7 mm (got {})", num(v))) };
+    let nonneg = |name: &str, v: f64| if v.is_finite() && v >= 0.0 { Ok(()) } else { Err(format!("{name} must be ≥ 0 (got {})", num(v))) };
+    for (n, v) in [("x", e.position[0]), ("y", e.position[1]), ("z", e.position[2]), ("yaw", e.yaw), ("pitch", e.pitch), ("roll", e.roll)] {
+        if !v.is_finite() || v.abs() > 1e9 {
+            return Err(format!("{n} = {v} is not a usable position/angle"));
+        }
+    }
+    // refractive / IR optics domain: 1 nm – 1 mm (all catalogue data lie within 0.15–25 µm)
+    let wl = |name: &str, v: f64| if v.is_finite() && (1.0..=1e6).contains(&v) { Ok(()) } else { Err(format!("{name} must lie in 1 nm – 1 mm (got {v} nm)")) };
+    let spectrum = |s: &crate::spectrum::Spectrum| -> Result<(), String> {
+        use crate::spectrum::Spectrum as S;
+        match s {
+            S::Monochromatic { wl_nm } => wl("wavelength", *wl_nm),
+            S::Gaussian { center_nm, fwhm_nm } | S::Lorentzian { center_nm, fwhm_nm } => {
+                wl("centre wavelength", *center_nm)?;
+                nonneg("line width", *fwhm_nm)
+            }
+            S::Blackbody { temp_k, min_nm, max_nm } => {
+                pos("temperature", *temp_k)?;
+                wl("band start", *min_nm)?;
+                wl("band end", *max_nm)?;
+                if max_nm > min_nm { Ok(()) } else { Err("blackbody band needs max > min".into()) }
+            }
+            S::Lines { lines } => {
+                if lines.is_empty() {
+                    return Err("emission-line spectrum has no lines".into());
+                }
+                lines.iter().try_for_each(|l| wl("line wavelength", l.wl_nm))
+            }
+            S::Tabulated { wl_nm, power } => {
+                if wl_nm.len() < 2 || wl_nm.len() != power.len() || wl_nm.iter().any(|w| !(*w >= 1.0 && *w <= 1e6)) || power.iter().any(|p| !(*p >= 0.0)) || power.iter().sum::<f64>() <= 0.0 {
+                    return Err("tabulated spectrum needs ≥ 2 points, λ > 0, power ≥ 0 and some power".into());
+                }
+                Ok(())
+            }
+        }
+    };
+    if let Some(l) = &e.lidt {
+        if let Some(p) = &l.pulsed {
+            for (n, v) in [("LIDT fluence", p.fluence_j_cm2), ("LIDT pulse length", p.pulse_s), ("LIDT wavelength", p.wl_nm)] {
+                if !(v.is_finite() && v > 0.0) {
+                    return Err(format!("{n} must be > 0 (got {})", num(v)));
+                }
+            }
+        }
+        if let Some(c) = &l.cw {
+            for (n, v) in [("CW LIDT", c.w_per_cm), ("CW LIDT wavelength", c.wl_nm)] {
+                if !(v.is_finite() && v > 0.0) {
+                    return Err(format!("{n} must be > 0 (got {})", num(v)));
+                }
+            }
+        }
+        if let Some(b) = &l.bulk {
+            for (n, v) in [("bulk threshold", b.intensity_w_cm2), ("bulk threshold pulse length", b.pulse_s), ("bulk threshold wavelength", b.wl_nm)] {
+                if !(v.is_finite() && v > 0.0) {
+                    return Err(format!("{n} must be > 0 (got {})", num(v)));
+                }
+            }
+        }
+    }
+    match &e.kind {
+        ElementKind::LaserSource { power_w, spectrum: sp, emission, waist_mm, waist_z_mm, .. } => {
+            nonneg("power", *power_w)?;
+            for w in waist_mm {
+                pos("waist", *w)?;
+            }
+            for z in waist_z_mm {
+                if !(z.is_finite() && z.abs() <= 1e9) {
+                    return Err(format!("waist position {z} is not usable"));
+                }
+            }
+            spectrum(sp)?;
+            if let crate::scene::Emission::Pulsed { duration_s, rep_rate_hz, .. } = emission {
+                pos("pulse duration", *duration_s)?;
+                pos("repetition rate", *rep_rate_hz)?;
+            }
+        }
+        ElementKind::ExtendedSource { power_w, spectrum: sp, .. } => {
+            nonneg("power", *power_w)?;
+            spectrum(sp)?;
+        }
+        ElementKind::Lens { diameter_mm, center_thickness_mm, .. } | ElementKind::Waveplate { diameter_mm, thickness_mm: center_thickness_mm, .. } => {
+            pos("diameter", *diameter_mm)?;
+            pos("thickness", *center_thickness_mm)?;
+        }
+        ElementKind::Doublet { diameter_mm, t1_mm, t2_mm, .. } => {
+            pos("diameter", *diameter_mm)?;
+            pos("thickness 1", *t1_mm)?;
+            pos("thickness 2", *t2_mm)?;
+        }
+        ElementKind::Mirror { diameter_mm, thickness_mm, decenter_mm, .. } => {
+            pos("diameter", *diameter_mm)?;
+            pos("thickness", *thickness_mm)?;
+            if decenter_mm.iter().any(|v| !(v.is_finite() && v.abs() <= 1e7)) {
+                return Err("mirror decentre must be finite and ≤ 1e7 mm".into());
+            }
+        }
+        ElementKind::Polarizer { diameter_mm, transmission, extinction_ratio, .. } => {
+            pos("diameter", *diameter_mm)?;
+            if !(0.0..=1.0).contains(transmission) {
+                return Err(format!("polariser transmission must lie in [0, 1] (got {transmission})"));
+            }
+            if !(*extinction_ratio >= 1.0) {
+                return Err(format!("extinction ratio must be ≥ 1 (got {extinction_ratio})"));
+            }
+        }
+        ElementKind::Prism { apex_angle_deg, leg_mm, height_mm, .. } => {
+            pos("leg", *leg_mm)?;
+            pos("height", *height_mm)?;
+            if !(*apex_angle_deg > 0.0 && *apex_angle_deg < 180.0) {
+                return Err("apex angle must lie in (0, 180)°".into());
+            }
+        }
+        ElementKind::BeamsplitterCube { size_mm, .. } => pos("size", *size_mm)?,
+        ElementKind::Grating { width_mm, height_mm, lines_per_mm, .. } => {
+            pos("width", *width_mm)?;
+            pos("height", *height_mm)?;
+            nonneg("lines per mm", *lines_per_mm)?;
+        }
+        ElementKind::Aperture { outer_mm, hole } => {
+            pos("outer size", *outer_mm)?;
+            match hole {
+                crate::scene::Hole::Circle { diameter_mm } => nonneg("hole diameter", *diameter_mm)?,
+                crate::scene::Hole::Rect { width_mm, height_mm } => {
+                    nonneg("hole width", *width_mm)?;
+                    nonneg("hole height", *height_mm)?;
+                }
+            }
+        }
+        ElementKind::BeamDump { width_mm, height_mm, depth_mm, convection_w_m2k, duration_s, .. } => {
+            pos("width", *width_mm)?;
+            pos("height", *height_mm)?;
+            pos("depth", *depth_mm)?;
+            nonneg("convection coefficient", *convection_w_m2k)?;
+            pos("transient duration", *duration_s)?;
+        }
+        ElementKind::BeamDisplacer { width_mm, height_mm, length_mm, .. } | ElementKind::NonlinearCrystal { width_mm, height_mm, length_mm, .. } => {
+            pos("width", *width_mm)?;
+            pos("height", *height_mm)?;
+            pos("length", *length_mm)?;
+            if let ElementKind::NonlinearCrystal { grid, .. } = &e.kind {
+                if !(16..=1024).contains(grid) {
+                    return Err(format!("conversion grid must lie in 16–1024 (got {grid})"));
+                }
+            }
+        }
+        ElementKind::Detector { width_mm, height_mm, nx, ny, .. } => {
+            pos("width", *width_mm)?;
+            pos("height", *height_mm)?;
+            // each thread keeps its own map: 2048² pixels ≈ 32 MB per thread
+            if !(1..=2048).contains(nx) || !(1..=2048).contains(ny) {
+                return Err(format!("detector pixels must lie in 1–2048 per side (got {nx} × {ny})"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reject settings that have no meaning (rather than running into nonsense or forever).
+fn check_settings(st: &crate::scene::Settings) -> Result<(), String> {
+    let frac = |name: &str, v: f64| if v.is_finite() && (0.0..1.0).contains(&v) { Ok(()) } else { Err(format!("Settings: {name} must lie in [0, 1), got {v}")) };
+    frac("min relative power", st.min_relative_power)?;
+    frac("roulette threshold", st.roulette_relative_power)?;
+    frac("wave min path power", st.wave.min_path_power)?;
+    // memory bounds: a 2048² field is ≈ 130 MB per polarisation component and path
+    if !(16..=2048).contains(&st.wave.grid) {
+        return Err(format!("Settings: wave-optics grid must lie in 16–2048 (got {})", st.wave.grid));
+    }
+    if st.max_display_segments > 2_000_000 {
+        return Err(format!("Settings: displayed segments are limited to 2 000 000 (got {})", st.max_display_segments));
+    }
+    if st.wave.realizations == 0 {
+        return Err("Settings: M² realisations must be ≥ 1".into());
+    }
+    if !(st.caustic_step_mm > 0.0 && st.caustic_step_mm.is_finite()) {
+        return Err(format!("Settings: caustic step must be > 0 (got {})", st.caustic_step_mm));
+    }
+    if !(st.ghost.min_power > 0.0 && st.ghost.min_power < 1.0) {
+        return Err(format!("Settings: ghost cutoff must lie in (0, 1) (got {})", st.ghost.min_power));
+    }
+    Ok(())
+}
+
 pub fn build(scene: &Scene) -> Result<World, String> {
+    check_settings(&scene.settings)?;
+    let mut ids = std::collections::HashSet::new();
+    for e in &scene.elements {
+        if !ids.insert(e.id.as_str()) {
+            return Err(format!("duplicate element id '{}' ({}): ids must be unique", e.id, e.name));
+        }
+    }
     let mut mats: HashMap<String, Material> = HashMap::new();
     for m in material::catalog() {
         mats.insert(m.name.to_lowercase(), m);
@@ -256,6 +484,7 @@ pub fn build(scene: &Scene) -> Result<World, String> {
             elem_of: vec![None; scene.elements.len()],
             conversions: vec![],
             warnings: vec![],
+            bvh: Default::default(),
         },
     };
     for (i, e) in scene.elements.iter().enumerate() {
@@ -266,19 +495,58 @@ pub fn build(scene: &Scene) -> Result<World, String> {
     }
     // Warn when a source wavelength lies outside a material's data range.
     let mut w = b.world;
+    w.bvh = crate::bvh::Bvh::build(&w.elements.iter().map(|e| (e.center, e.radius)).collect::<Vec<_>>());
     let mut used: Vec<&Material> = w.media.iter().map(|m| &m.mat).collect();
     for s in &w.surfaces {
         if let SurfKind::Interface { coating: ResolvedCoating::Layers(l), .. } = &s.kind {
             used.extend(l.iter().map(|(m, _)| m));
         }
     }
-    let mut warn = vec![];
+    let mut warn: Vec<String> = vec![];
     for src in &w.sources {
         for m in &used {
             if let Some([lo, hi]) = m.range_um {
                 let msg = format!("{}: {:.1} nm is outside the data range of '{}' ({:.0}–{:.0} nm); values are extrapolated/clamped", src.id, src.mean_wl_um * 1e3, m.name, lo * 1e3, hi * 1e3);
                 if (src.mean_wl_um < lo || src.mean_wl_um > hi) && !warn.contains(&msg) {
                     warn.push(msg);
+                }
+            }
+        }
+    }
+    // every medium (and film) needs a usable index at every source wavelength
+    for src in &w.sources {
+        let (lo, hi) = src.spectrum.range_nm();
+        for wl_nm in [lo, src.mean_wl_um * 1e3, hi] {
+            for m in &used {
+                let n = m.index(wl_nm * 1e-3);
+                if !(n.re.is_finite() && n.im.is_finite() && n.re > 0.0) {
+                    return Err(format!("{}: '{}' has no valid refractive index at {:.4} nm (its dispersion formula breaks down there; data range {})", src.id, m.name, wl_nm, m.range_um.map_or("unknown".into(), |[a, b]| format!("{:.0}–{:.0} nm", a * 1e3, b * 1e3))));
+                }
+            }
+        }
+    }
+    // Measured coatings: source wavelengths outside the data (or outside the metal's index data)
+    for surf in &w.surfaces {
+        let SurfKind::Interface { coating: ResolvedCoating::Tabulated(m), .. } = &surf.kind else { continue };
+        for src in &w.sources {
+            let (lo, hi) = src.spectrum.range_nm();
+            for wl in [lo, src.mean_wl_um * 1e3, hi] {
+                if !m.covers(wl) {
+                    let msg = format!("{}: coating '{}' on {} has no measured data at {:.1} nm (data {:.0}–{:.0} nm); the nearest measured value is used", src.id, m.name, surf.name, wl, m.wl_range_nm[0], m.wl_range_nm[1]);
+                    if !warn.contains(&msg) {
+                        warn.push(msg);
+                    }
+                    break;
+                }
+            }
+            if let Some(mt) = &m.metal {
+                if let Some([a, b]) = mt.range_um {
+                    if src.mean_wl_um < a || src.mean_wl_um > b {
+                        let msg = format!("{}: the Fresnel angle extrapolation of '{}' uses {} index data outside its range ({:.0}–{:.0} nm)", src.id, m.name, mt.name, a * 1e3, b * 1e3);
+                        if !warn.contains(&msg) {
+                            warn.push(msg);
+                        }
+                    }
                 }
             }
         }
@@ -333,6 +601,19 @@ impl<'a> Builder<'a> {
                 }
                 return Ok(ResolvedCoating::Ideal { r: *reflectance, a: *absorptance });
             }
+            Coating::Tabulated(t) => {
+                let metal = t.fresnel_metal.as_deref().map(|m| self.mat(m)).transpose()?;
+                return Ok(ResolvedCoating::Tabulated(std::sync::Arc::new(crate::tabcoat::TabModel::new(t, metal)?)));
+            }
+            Coating::Layers { layers } if layers.iter().any(|l| !(l.thickness_nm.is_finite() && l.thickness_nm >= 0.0 && l.thickness_nm <= 1e6)) => {
+                return Err("coating layer thicknesses must lie in 0–1e6 nm".into());
+            }
+            Coating::QuarterWaveAr { design_nm, .. } | Coating::Stack { design_nm, .. } if !(design_nm.is_finite() && *design_nm > 0.0 && *design_nm <= 1e6) => {
+                return Err(format!("coating design wavelength must lie in (0, 1e6] nm (got {design_nm})"));
+            }
+            Coating::Metal { thickness_nm, .. } if !(thickness_nm.is_finite() && *thickness_nm >= 0.0 && *thickness_nm <= 1e6) => {
+                return Err(format!("metal film thickness must lie in 0–1e6 nm (got {thickness_nm})"));
+            }
             Coating::Layers { layers } => {
                 layers.iter().map(|l| Ok((self.mat(&l.material)?, l.thickness_nm * 1e-3))).collect::<Result<_, String>>()?
             }
@@ -386,6 +667,7 @@ impl<'a> Builder<'a> {
     }
 
     fn element(&mut self, idx: usize, e: &ElementSpec) -> Result<(), String> {
+        validate_element(e)?;
         let frame = Frame::from_pose(e.position, e.yaw, e.pitch, e.roll);
         let first = self.world.surfaces.len();
         let name = if e.name.is_empty() { e.id.clone() } else { e.name.clone() };
@@ -634,6 +916,7 @@ impl<'a> Builder<'a> {
             }
             ElementKind::BeamTube { inner_diameter_mm, wall_mm, segments, tolerance_mm } => {
                 crate::tube::validate(*inner_diameter_mm, *wall_mm, segments)?;
+                crate::tube::check_budget(*inner_diameter_mm, *wall_mm, segments, *tolerance_mm)?;
                 let ro = inner_diameter_mm / 2.0 + wall_mm;
                 let tris = crate::tube::triangles(*inner_diameter_mm, *wall_mm, segments, *tolerance_mm);
                 let mesh = Mesh::from_tris("wall", tris)?;
@@ -877,6 +1160,8 @@ fn jones(p: &Polarization) -> Option<[C64; 2]> {
 }
 
 /// Parse a stack formula such as "(HL)^8 H", "0.5L H 0.5L", "2(HL)^3" → [(symbol, QW multiple)].
+const MAX_STACK_LAYERS: usize = 10_000;
+
 pub fn parse_stack(f: &str) -> Result<Vec<(char, f64)>, String> {
     fn parse_seq(ch: &[char], i: &mut usize, depth: usize) -> Result<Vec<(char, f64)>, String> {
         let mut out = vec![];
@@ -927,6 +1212,11 @@ pub fn parse_stack(f: &str) -> Result<Vec<(char, f64)>, String> {
                     *i += 1;
                 }
                 let n: usize = ch[s..*i].iter().collect::<String>().parse().map_err(|_| "bad repeat count")?;
+                // real coatings have at most a few hundred layers; refuse absurd repeats before
+                // allocating them (a huge count would abort the process on allocation failure)
+                if group.len().saturating_mul(n).saturating_add(out.len()) > MAX_STACK_LAYERS {
+                    return Err(format!("stack formula expands to more than {MAX_STACK_LAYERS} layers"));
+                }
                 let g = group.clone();
                 for _ in 1..n {
                     group.extend(g.iter().cloned());
@@ -959,7 +1249,7 @@ pub fn coating_curve(scene_materials: &[Material], ambient: &str, coating: &Coat
     let b = Builder {
         scene: &scene,
         mats,
-        world: World { media: vec![Medium { mat: amb.clone(), owner: None, optic_axis: None, double_refraction: false }], surfaces: vec![], elements: vec![], sources: vec![], detectors: vec![], dumps: vec![], meshes: vec![], tubes: vec![], elem_of: vec![], conversions: vec![], warnings: vec![] },
+        world: World { media: vec![Medium { mat: amb.clone(), owner: None, optic_axis: None, double_refraction: false }], surfaces: vec![], elements: vec![], sources: vec![], detectors: vec![], dumps: vec![], meshes: vec![], tubes: vec![], elem_of: vec![], conversions: vec![], warnings: vec![], bvh: Default::default() },
     };
     let rc = b.coating(coating, true)?;
     let sub = b.mat(substrate)?;

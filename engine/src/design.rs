@@ -168,7 +168,7 @@ fn caustic_for<'a>(r: &'a SimResult, source: &Option<String>, element: &str) -> 
         .iter()
         .filter(|c| source.as_ref().is_none_or(|s| *s == c.source_id))
         .filter_map(|c| c.surfaces.iter().rev().find(|s| s.element_id == element).map(|s| (c, s)))
-        .max_by(|a, b| a.1.power_in.partial_cmp(&b.1.power_in).unwrap())
+        .max_by(|a, b| a.1.power_in.total_cmp(&b.1.power_in))
 }
 
 /// Refractive index of the medium the beam is in just after path length `s`.
@@ -604,7 +604,7 @@ pub fn tolerance(req: &ToleranceRequest, cancel: &(dyn Fn() -> bool + Sync)) -> 
         .enumerate()
         .map(|(j, g)| {
             let mut v: Vec<f64> = trials.iter().map(|t| t[j]).filter(|x| x.is_finite()).collect();
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v.sort_by(|a, b| a.total_cmp(b));
             let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
             let std = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len().max(2) - 1) as f64).sqrt();
             GoalStats {

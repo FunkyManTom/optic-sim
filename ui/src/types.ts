@@ -39,7 +39,14 @@ export type Coating =
   | { type: "stack"; formula: string; design_nm: number; high: string; low: string; mid?: string | null; aoi_deg: number }
   | { type: "quarter_wave_ar"; material: string; design_nm: number }
   | { type: "metal"; metal: string; thickness_nm: number; overcoat?: LayerSpec | null }
-  | { type: "ideal"; reflectance: number; absorptance: number };
+  | { type: "ideal"; reflectance: number; absorptance: number }
+  | ({ type: "tabulated" } & TabulatedCoating);
+
+export interface CoatingCurve { aoi_deg: number; pol: "unpolarized" | "s" | "p"; wl_nm: number[]; r: number[]; t?: number[] | null }
+export interface TabulatedCoating { name: string; source: string; kind: "dielectric" | "metal"; curves: CoatingCurve[]; n_eff?: [number, number] | null; fresnel_metal?: string | null }
+/** Library entry from GET /api/coatings. */
+export interface CoatingInfo { id: string; label: string; kind: "dielectric" | "metal"; aoi_range_deg: [number, number]; wl_range_nm: [number, number]; n_eff: [number, number]; n_eff_origin: [string, string]; n_eff_note: [string | null, string | null]; source: string }
+export interface CoatingLibrary { dir: string; coatings: CoatingInfo[]; missing: { file: string; label: string; url: string }[]; errors: string[]; failed?: string[] }
 
 export type GratingModel =
   | { type: "table"; orders: [number, number][] }
@@ -48,7 +55,7 @@ export type GratingModel =
 
 export type Emission =
   | { type: "cw" }
-  | { type: "pulsed"; duration_s: number; rep_rate_hz: number; shape?: "gaussian" | "sech2" | "square" };
+  | { type: "pulsed"; duration_s: number; rep_rate_hz: number; shape?: "gaussian" | "sech2" | "square"; single_longitudinal_mode?: boolean };
 
 export interface Qbfs { norm_radius: number; coeffs: number[] }
 
@@ -90,7 +97,11 @@ export interface Thermal {
 export interface Lidt {
   pulsed?: { fluence_j_cm2: number; pulse_s: number; wl_nm: number } | null;
   cw?: { w_per_cm: number; wl_nm: number } | null;
+  bulk?: BulkLidt | null;
 }
+
+/** Bulk damage threshold as peak irradiance (engine material.rs BulkLidt). */
+export interface BulkLidt { intensity_w_cm2: number; pulse_s: number; wl_nm: number; slm?: boolean; source?: string }
 
 interface Base {
   lidt?: Lidt | null;
@@ -138,7 +149,11 @@ export interface Settings {
   wave?: WaveSettings;
   breakdown?: { likely_w_cm2: number; caution_w_cm2: number } | null;
   max_seconds?: number;
+  ghost?: GhostSettings;
 }
+
+export interface GhostSettings { min_power: number; max_paths: number }
+export const DEFAULT_GHOST: GhostSettings = { min_power: 1e-4, max_paths: 64 };
 
 export interface WaveSettings {
   enabled: boolean;
@@ -163,7 +178,7 @@ export interface Scene {
 export interface CausticSample { s: number; pos: [number, number, number]; wx: number; wy: number; w_major: number; w_minor: number; intensity_w_cm2: number }
 export interface Breakdown { peak_power_w: number; max_intensity_w_cm2: number; max_at_s: number; max_at_pos: [number, number, number]; likely_w_cm2: number; caution_w_cm2: number; level: "ok" | "caution" | "likely"; self_focusing_power_w: number; note: string }
 export interface Waist { s: number; pos: [number, number, number]; axis: string; w0_mm: number; rayleigh_mm: number; medium: string }
-export interface SurfaceBeam { s: number; surface: string; element_id: string; wx: number; wy: number; branch: string }
+export interface SurfaceBeam { s: number; surface: string; element_id: string; wx: number; wy: number; branch: string; power_in?: number; aoi_air_deg?: number | null }
 export interface Caustic { source_id: string; wavelength_nm: number; samples: CausticSample[]; waists: Waist[]; surfaces: SurfaceBeam[]; path_points: [number, number, number][]; terminated_by: string; peak_power_w: number; breakdown: Breakdown | null }
 
 export interface DetectorResult {
@@ -193,12 +208,18 @@ export interface SimResult {
   wave: WaveReport;
   safety?: SafetyReport;
   conversions?: ConversionReport[];
+  paraxial?: ElementParaxial[];
 }
+
+/** Paraxial focal data of one element (engine paraxial.rs), per local axis [x, y]. */
+export interface ElementParaxial { id: string; wavelength_nm: number; efl_mm: [number | null, number | null]; bfl_mm: [number | null, number | null]; ffl_mm: [number | null, number | null]; back_focus: [[number, number, number] | null, [number, number, number] | null]; front_focus: [[number, number, number] | null, [number, number, number] | null] }
 
 export interface DamageCheck { source_id: string; element_id: string; surface: string; kind: string; value: number; threshold: number; unit: string; ratio: number; level: string; note: string }
 export interface BIntegral { source_id: string; peak_power_w: number; total_rad: number; contributions: [string, number][]; self_focusing: [string, number][]; level: string }
 export interface ThermalLens { element_id: string; heat_w: number; beam_radius_mm: number; focal_length_mm: number | null; opd_waves: number | null; level: string; note: string }
-export interface SafetyReport { damage: DamageCheck[]; b_integral: BIntegral[]; thermal_lens: ThermalLens[]; warnings: string[] }
+export interface GhostFocus { source_id: string; path: string; main_beam: boolean; power_fraction: number; pos: [number, number, number]; medium: string; element_id: string | null; is_focus: boolean; w_major_mm: number; w_minor_mm: number; intensity_w_cm2: number; fluence_j_cm2: number | null; threshold_w_cm2: number | null; ratio: number | null; level: string; note: string; path_points: [number, number, number][] }
+export interface GhostReport { foci: GhostFocus[]; damage: DamageCheck[]; paths_analysed: number; paths_found: number; truncated: boolean; min_power: number; warnings: string[] }
+export interface SafetyReport { damage: DamageCheck[]; b_integral: BIntegral[]; thermal_lens: ThermalLens[]; ghosts?: GhostReport; warnings: string[] }
 
 export interface ConversionReport {
   crystal_id: string; process: string; inputs: string[]; input_wavelengths_nm: number[]; output_source_id: string; output_wavelength_nm: number;

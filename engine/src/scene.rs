@@ -55,6 +55,23 @@ pub struct Settings {
     pub breakdown: Option<BreakdownOverride>,
     /// Wall-clock limit for one simulation (s); the server stops longer runs.
     pub max_seconds: f64,
+    pub ghost: GhostSettings,
+}
+
+/// Ghost-focus safety analysis: every laser beam path (reflection/transmission branches,
+/// grating orders) carrying at least `min_power` of the source power is followed, at most the
+/// `max_paths` strongest, and checked for air breakdown, bulk damage and surface LIDT.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GhostSettings {
+    pub min_power: f64,
+    pub max_paths: usize,
+}
+
+impl Default for GhostSettings {
+    fn default() -> Self {
+        GhostSettings { min_power: 1e-4, max_paths: 64 }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -103,6 +120,7 @@ impl Default for Settings {
             wave: WaveSettings::default(),
             breakdown: None,
             max_seconds: 60.0,
+            ghost: GhostSettings::default(),
         }
     }
 }
@@ -144,6 +162,9 @@ pub struct Lidt {
     pub pulsed: Option<PulsedLidt>,
     #[serde(default)]
     pub cw: Option<CwLidt>,
+    /// Bulk (internal) damage threshold; overrides the material's published value.
+    #[serde(default)]
+    pub bulk: Option<crate::material::BulkLidt>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -190,6 +211,11 @@ pub enum Emission {
         rep_rate_hz: f64,
         #[serde(default)]
         shape: PulseShape,
+        /// Single longitudinal mode (injection-seeded). Unseeded multimode Q-switched lasers
+        /// have mode-beating intensity spikes that lower bulk damage thresholds ≈ 4×
+        /// (Smith & Do, Appl. Opt. 47, 4812 (2008)).
+        #[serde(default)]
+        single_longitudinal_mode: bool,
     },
 }
 
@@ -207,7 +233,7 @@ impl Emission {
     pub fn peak_power(&self, avg_w: f64) -> f64 {
         match self {
             Emission::Cw => avg_w,
-            Emission::Pulsed { duration_s, rep_rate_hz, shape } => {
+            Emission::Pulsed { duration_s, rep_rate_hz, shape, .. } => {
                 let e = avg_w / rep_rate_hz.max(1e-30);
                 // P_peak = k·E/τ_FWHM: Gaussian k = 2√(ln2/π) ≈ 0.9394, sech² k = 0.8814
                 let k = match shape {
@@ -314,6 +340,61 @@ pub enum Coating {
     Metal { metal: String, thickness_nm: f64, #[serde(default)] overcoat: Option<LayerSpec> },
     /// Idealised, polarisation- and wavelength-independent: reflectance R and absorptance A.
     Ideal { reflectance: f64, #[serde(default)] absorptance: f64 },
+    /// Measured R(λ) (and optionally T(λ)) curves, e.g. vendor raw data (see `TabulatedCoating`).
+    Tabulated(TabulatedCoating),
+}
+
+/// Measured coating performance at one or more angles of incidence (in air). Other angles use
+/// the thin-film blue shift λ(θ) = λ₀·√(1 − sin²θ/n_eff²) (H. A. Macleod, "Thin-Film Optical
+/// Filters", 5th ed., ch. on tilted filters), interpolating between measured angles.
+/// The data carry no phase: amplitudes follow the `Ideal` convention r_s = −√R_s, r_p = +√R_p.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TabulatedCoating {
+    pub name: String,
+    /// Data source / citation (e.g. "Thorlabs raw data, e02reflectiondata.xlsx").
+    #[serde(default)]
+    pub source: String,
+    /// What happens to the light that is not reflected when no T is given.
+    #[serde(default)]
+    pub kind: TabulatedKind,
+    pub curves: Vec<CoatingCurve>,
+    /// Effective index [s, p] for the angular shift; None = fit from two measured angles where
+    /// possible, else 1.7 (flagged as assumed). Not used for metal films.
+    #[serde(default)]
+    pub n_eff: Option<[f64; 2]>,
+    /// Metal films: catalogue metal whose Fresnel reflectance ratio R(θ)/R(θ_meas) extrapolates
+    /// the curves beyond the measured angles (protective overcoat neglected).
+    #[serde(default)]
+    pub fresnel_metal: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TabulatedKind {
+    /// Lossless dielectric stack: T = 1 − R.
+    #[default]
+    Dielectric,
+    /// Opaque metal film: T = 0, A = 1 − R.
+    Metal,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CurvePol {
+    Unpolarized,
+    S,
+    P,
+}
+
+/// One measured curve: fractions (0–1) versus vacuum wavelength in nm.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoatingCurve {
+    pub aoi_deg: f64,
+    pub pol: CurvePol,
+    pub wl_nm: Vec<f64>,
+    pub r: Vec<f64>,
+    #[serde(default)]
+    pub t: Option<Vec<f64>>,
 }
 
 impl Default for Coating {

@@ -64,9 +64,19 @@ pub fn simulate(d: &DumpDef, p_abs: f64, spot_w_mm: f64) -> ThermalResult {
         let target = time + dt_out;
         while time < target - 1e-12 {
             let g = d.h * a + 4.0 * th.emissivity * SIGMA * a * t.powi(3);
-            let dt = (0.05 * cap / g.max(1e-12)).min(target - time);
+            let tau_loc = 0.05 * cap / g.max(1e-12);
+            if tau_loc < 1e-6 * dt_out {
+                // local time constant far below the output step: the block follows its
+                // quasi-steady state (avoids millions of stiff RK4 steps)
+                t = t_ss;
+                time = target;
+                break;
+            }
             let f = |x: f64| net(x) / cap;
             let k1 = f(t);
+            // explicit steps must not overshoot when heating is fast compared with cooling
+            let dt_heat = 0.02 * ((t - ta).abs() + 1.0) / k1.abs().max(1e-300);
+            let dt = tau_loc.min(dt_heat).min(target - time);
             let k2 = f(t + 0.5 * dt * k1);
             let k3 = f(t + 0.5 * dt * k2);
             let k4 = f(t + dt * k3);

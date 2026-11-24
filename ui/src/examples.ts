@@ -42,7 +42,7 @@ function stressTable(): Scene {
     mk("Transparent probe plane", 500, 140, 90, "A · probe after fold", { width_mm: 30, height_mm: 30, nx: 96, ny: 96, wave: false }),
     mk("Cube beamsplitter 50:50", 500, 200, 90, "A · BS 50:50 (1\")", { size_mm: 25.4, face_coating: AR }),
     // arm 1 (transmitted, +Y): SHG, dichroic separation, focus
-    mk("BBO SHG 1064→532 (type I)", 500, 280, 90, "A1 · BBO SHG 10×10×4", { width_mm: 10, height_mm: 10, coating: AR }),
+    mk("BBO SHG 1064→532 (type I)", 500, 280, 90, "A1 · BBO SHG 10×10×4", { width_mm: 10, height_mm: 10, coating: AR, axis_azimuth_deg: 90 }),
     mk("Dielectric HR @1064, 45°", 500, 360, fold(90, 0), "A1 · dichroic HR532 / T1064", { coating: HR(532) }),
     mk("Beam dump (black Al)", 500, 480, 90, "A1 · 1064 dump"),
     mk("Transparent probe plane", 560, 360, 0, "A1 · 532 probe", { width_mm: 20, height_mm: 20, nx: 96, ny: 96, wave: false }),

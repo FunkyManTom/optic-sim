@@ -1,5 +1,7 @@
 //! Local HTTP server: JSON API around the engine + static hosting of the web UI.
 
+mod coatings;
+
 use axum::{
     Json, Router,
     http::StatusCode,
@@ -11,7 +13,7 @@ use engine::spectrum::Spectrum;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::{compression::CompressionLayer, cors::CorsLayer, services::ServeDir};
 
 type ApiResult = Result<Json<Value>, (StatusCode, String)>;
 
@@ -19,19 +21,39 @@ fn bad(e: impl ToString) -> (StatusCode, String) {
     (StatusCode::BAD_REQUEST, e.to_string())
 }
 
-/// Generation counter: every simulate request (and an explicit stop) supersedes the previous
-/// run, which then aborts at its next checkpoint instead of running on in the background.
-static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Generation that was stopped explicitly by the user (to report the right reason).
-static STOPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Per-client generation counters: every simulate request (and an explicit stop) supersedes the
+/// same client's previous run, which then aborts at its next checkpoint instead of running on in
+/// the background. Clients (browser tabs) identify themselves with an `x-client-id` header, so
+/// two open tabs do not cancel each other's runs.
+static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static CURRENT: std::sync::Mutex<Option<std::collections::HashMap<String, (u64, bool)>>> = std::sync::Mutex::new(None);
 
-async fn simulate(Json(scene): Json<Scene>) -> ApiResult {
-    use std::sync::atomic::Ordering;
-    let my_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+fn client_id(h: &axum::http::HeaderMap) -> String {
+    h.get("x-client-id").and_then(|v| v.to_str().ok()).unwrap_or("default").chars().take(64).collect()
+}
+/// Start a new generation for `client` and return it.
+fn begin(client: &str) -> u64 {
+    let g = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CURRENT.lock().unwrap().get_or_insert_with(Default::default).insert(client.to_string(), (g, false));
+    g
+}
+/// (still current, stopped by the user)
+fn state(client: &str, gen_: u64) -> (bool, bool) {
+    let m = CURRENT.lock().unwrap();
+    match m.as_ref().and_then(|m| m.get(client)) {
+        Some(&(g, stopped)) => (g == gen_ && !stopped, g == gen_ && stopped),
+        None => (false, false),
+    }
+}
+
+async fn simulate(headers: axum::http::HeaderMap, Json(scene): Json<Scene>) -> ApiResult {
+    let client = client_id(&headers);
+    let my_gen = begin(&client);
     let limit = if scene.settings.max_seconds > 0.0 { scene.settings.max_seconds } else { f64::INFINITY };
+    let c2 = client.clone();
     let res = tokio::task::spawn_blocking(move || {
         let t0 = std::time::Instant::now();
-        let r = engine::simulate_cancellable(&scene, &|| GENERATION.load(Ordering::Relaxed) != my_gen || t0.elapsed().as_secs_f64() > limit);
+        let r = engine::simulate_cancellable(&scene, &|| !state(&c2, my_gen).0 || t0.elapsed().as_secs_f64() > limit);
         (r, t0.elapsed().as_secs_f64())
     })
     .await
@@ -39,9 +61,10 @@ async fn simulate(Json(scene): Json<Scene>) -> ApiResult {
     match res {
         (Ok(r), _) => Ok(Json(serde_json::to_value(r).map_err(bad)?)),
         (Err(e), secs) if e == "cancelled" => {
-            if STOPPED.load(Ordering::SeqCst) == my_gen {
+            let (current, stopped) = state(&client, my_gen);
+            if stopped {
                 Err((StatusCode::CONFLICT, "stopped by user".into()))
-            } else if GENERATION.load(Ordering::SeqCst) != my_gen {
+            } else if !current {
                 Err((StatusCode::CONFLICT, "superseded by a newer request".into()))
             } else {
                 Err((
@@ -54,13 +77,13 @@ async fn simulate(Json(scene): Json<Scene>) -> ApiResult {
     }
 }
 
-/// Stop the running simulation (it aborts at its next checkpoint, typically within ms).
-async fn stop() -> Json<Value> {
-    use std::sync::atomic::Ordering;
-    let current = GENERATION.load(Ordering::SeqCst);
-    STOPPED.store(current, Ordering::SeqCst);
-    GENERATION.fetch_add(1, Ordering::SeqCst);
-    Json(json!({ "stopped": current }))
+/// Stop this client's running simulation (it aborts at its next checkpoint, typically within ms).
+async fn stop(headers: axum::http::HeaderMap) -> Json<Value> {
+    let client = client_id(&headers);
+    let mut m = CURRENT.lock().unwrap();
+    let e = m.get_or_insert_with(Default::default).entry(client).or_insert((0, false));
+    e.1 = true;
+    Json(json!({ "stopped": e.0 }))
 }
 
 /// Design runs (optimisation / tolerancing) have their own generation counter so that the
@@ -257,8 +280,22 @@ async fn material_full(Json(r): Json<MatReq>) -> ApiResult {
     Ok(Json(serde_json::to_value(m).map_err(bad)?))
 }
 
+async fn coatings_list() -> Json<Value> {
+    Json(coatings::status())
+}
+
+async fn coating_get(axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult {
+    let c = coatings::get(&id).ok_or_else(|| (StatusCode::NOT_FOUND, format!("coating '{id}' is not in the library")))?;
+    Ok(Json(serde_json::to_value(c).map_err(bad)?))
+}
+
+async fn coatings_download() -> ApiResult {
+    tokio::task::spawn_blocking(coatings::download_missing).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?.map(Json).map_err(bad)
+}
+
 #[tokio::main]
 async fn main() {
+    coatings::scan();
     let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8787);
     let ui_dir: PathBuf = std::env::var("UI_DIR").map(PathBuf::from).unwrap_or_else(|_| {
         let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -280,8 +317,13 @@ async fn main() {
         .route("/api/material_full", post(material_full))
         .route("/api/import/agf", post(import_agf))
         .route("/api/import/transmission", post(import_transmission))
+        .route("/api/coatings", get(coatings_list))
+        .route("/api/coatings/download", post(coatings_download))
+        .route("/api/coatings/{id}", get(coating_get))
         .fallback_service(ServeDir::new(&ui_dir))
         .layer(CorsLayer::permissive())
+        // results are several MB of JSON: compress (zstd or gzip, whichever the client accepts)
+        .layer(CompressionLayer::new())
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024));
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     println!("optic_sim server on http://{addr}  (UI from {})", ui_dir.display());

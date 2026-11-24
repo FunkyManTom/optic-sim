@@ -359,7 +359,7 @@ pub fn transmission_to_material(base: &Material, thickness_mm: f64, wl_nm: &[f64
     }
     let percent = t_meas.iter().cloned().fold(0.0, f64::max) > 1.5;
     let mut pairs: Vec<(f64, f64)> = wl_nm.iter().zip(t_meas).map(|(w, t)| (*w, if percent { t / 100.0 } else { *t })).collect();
-    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     pairs.dedup_by(|a, b| a.0 == b.0);
     let mut rows = vec![];
     let mut notes = vec![];
@@ -433,7 +433,7 @@ pub fn parse_agf(text: &str, catalog_name: &str) -> AgfImport {
                 Some(d) => {
                     // internal transmittance rows: λ (µm), τ, thickness (mm) → α = −ln τ / d
                     let mut rows: Vec<(f64, f64)> = it.iter().filter(|r| r.2 > 0.0 && r.1 > 0.0).map(|r| (r.0, -(r.1.min(1.0)).ln() / r.2)).collect();
-                    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
                     let absorption = if rows.len() >= 2 {
                         Some(Absorption::Coefficient { wl_um: rows.iter().map(|r| r.0).collect(), alpha_per_mm: rows.iter().map(|r| r.1).collect() })
                     } else {
@@ -452,6 +452,7 @@ pub fn parse_agf(text: &str, catalog_name: &str) -> AgfImport {
                         n2_m2_w: None,
                         dn_dt: None,
                         chi2: None,
+                        bulk_lidt: vec![],
                     });
                 }
                 None => skipped.push(format!("{name} (dispersion formula {formula} not supported)")),
@@ -488,4 +489,123 @@ pub fn parse_agf(text: &str, catalog_name: &str) -> AgfImport {
     }
     flush(&mut cur, &mut cd, &mut ld, &mut it, &mut out, &mut skipped);
     AgfImport { materials: out, skipped }
+}
+
+// ------------------------------------------------------------------------------------------
+// Vendor coating raw data (Thorlabs "Product Raw Data" spreadsheets)
+// ------------------------------------------------------------------------------------------
+
+/// One spreadsheet cell (the server unpacks .xlsx files into these).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell {
+    Num(f64),
+    Text(String),
+}
+
+/// Angle of incidence written in a text, e.g. "45° AOI", "AOI=8°", "taken at 8° AOI", "45˚".
+fn aoi_in(text: &str) -> Option<f64> {
+    let t = text.replace('˚', "°").replace("º", "°");
+    let b = t.as_bytes();
+    let deg = t.find('°')?;
+    let mut i = deg;
+    while i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'.') {
+        i -= 1;
+    }
+    t[i..deg].parse().ok()
+}
+
+fn text(c: Option<&Cell>) -> &str {
+    match c {
+        Some(Cell::Text(s)) => s.as_str(),
+        _ => "",
+    }
+}
+
+/// Interpret Thorlabs coating raw-data sheets as a `TabulatedCoating`.
+///
+/// Layout (all Thorlabs coating files): column A holds metadata (title, "Additional
+/// Information", sometimes "This data was taken at 8° AOI."); a header row has one or more
+/// "Wavelength (nm|µm)" columns, each followed by data columns such as "% Reflectance (45°,
+/// P-Pol.)", "% Transmission, S-Polarized" or "Reflectance, Unpol. (%)". The AOI is taken from
+/// the column header, else the row above it, else the sheet name, else the sheet's title or
+/// metadata, else `default_aoi`. Values are percent; rows with λ ≤ 0 are dropped.
+pub fn thorlabs_coating(name: &str, source: &str, kind: crate::scene::TabulatedKind, sheets: &[(String, Vec<Vec<Cell>>)], default_aoi: Option<f64>) -> Result<crate::scene::TabulatedCoating, String> {
+    use crate::scene::{CoatingCurve, CurvePol, TabulatedCoating};
+    let mut curves: Vec<CoatingCurve> = vec![];
+    for (sheet, rows) in sheets {
+        let Some(h) = rows.iter().position(|r| r.iter().skip(1).any(|c| text(Some(c)).to_lowercase().starts_with("wavelength"))) else { continue };
+        let hdr = &rows[h];
+        let above = if h > 0 { Some(&rows[h - 1]) } else { None };
+        // sheet-level AOI: sheet name, then any text above the header (title/metadata in any column)
+        let sheet_aoi = aoi_in(sheet).or_else(|| rows[..h].iter().flatten().find_map(|c| aoi_in(text(Some(c))))).or_else(|| rows.iter().filter_map(|r| r.first()).find_map(|c| aoi_in(text(Some(c)))));
+        let mut col = 1;
+        while col < hdr.len() {
+            let ht = text(hdr.get(col)).to_lowercase();
+            if !ht.starts_with("wavelength") {
+                col += 1;
+                continue;
+            }
+            let scale = if ht.contains("µm") || ht.contains("μm") || ht.contains("(um)") { 1000.0 } else { 1.0 };
+            let mut end = col + 1;
+            while end < hdr.len() && !text(hdr.get(end)).to_lowercase().starts_with("wavelength") {
+                end += 1;
+            }
+            // data columns of this group, keyed by (aoi, pol) → (R col, T col)
+            let mut groups: Vec<(f64, CurvePol, Option<usize>, Option<usize>)> = vec![];
+            for dc in col + 1..end {
+                let t = text(hdr.get(dc));
+                let tl = t.to_lowercase();
+                let is_r = tl.contains("reflect");
+                let is_t = tl.contains("transm");
+                if !is_r && !is_t {
+                    continue;
+                }
+                if !t.contains('%') {
+                    return Err(format!("{name}: column '{t}' in sheet '{sheet}' is not marked as percent"));
+                }
+                let pol = if tl.contains("p-pol") { CurvePol::P } else if tl.contains("s-pol") { CurvePol::S } else { CurvePol::Unpolarized };
+                // header, then the nearest labelled cell to the left in the row above (merged cells)
+                let above_aoi = above.and_then(|a| (col..=dc).rev().find_map(|k| aoi_in(text(a.get(k)))));
+                let aoi = aoi_in(t).or(above_aoi).or(sheet_aoi).or(default_aoi).ok_or_else(|| format!("{name}: no angle of incidence for column '{t}' in sheet '{sheet}'"))?;
+                let g = match groups.iter().position(|g| g.0 == aoi && g.1 == pol) {
+                    Some(i) => i,
+                    None => {
+                        groups.push((aoi, pol, None, None));
+                        groups.len() - 1
+                    }
+                };
+                if is_r { groups[g].2 = Some(dc) } else { groups[g].3 = Some(dc) }
+            }
+            for (aoi, pol, rc, tc) in groups {
+                let Some(rc) = rc else { continue }; // T without R is not used
+                let (mut wl, mut r, mut t) = (vec![], vec![], vec![]);
+                for row in &rows[h + 1..] {
+                    let (Some(Cell::Num(w)), Some(Cell::Num(rv))) = (row.get(col), row.get(rc)) else { continue };
+                    if *w <= 0.0 {
+                        continue;
+                    }
+                    let tv = match tc {
+                        Some(tc) => match row.get(tc) {
+                            Some(Cell::Num(v)) => Some(*v / 100.0),
+                            _ => continue,
+                        },
+                        None => None,
+                    };
+                    wl.push(w * scale);
+                    r.push(rv / 100.0);
+                    if let Some(v) = tv {
+                        t.push(v);
+                    }
+                }
+                if wl.len() >= 2 {
+                    curves.push(CoatingCurve { aoi_deg: aoi, pol, wl_nm: wl, r, t: tc.map(|_| t) });
+                }
+            }
+            col = end;
+        }
+    }
+    if curves.is_empty() {
+        return Err(format!("{name}: no reflectance data found"));
+    }
+    Ok(TabulatedCoating { name: name.into(), source: source.into(), kind, curves, n_eff: None, fresnel_metal: None })
 }

@@ -74,3 +74,33 @@ fn thermal_lens_from_absorbed_power() {
     approx(t.focal_length_mm, PI * k * w * w / (1.0 * dndt) * 1e3, 1e-6, "thermal focal length (mm)");
     approx(t.opd_waves, 1.0 * dndt / (2.0 * PI * k) / 1.064e-6, 1e-9, "OPD in waves");
 }
+
+#[test]
+fn thermal_lens_heat_in_monte_carlo_mode() {
+    // Regression: coating absorption must be booked as heat in Monte-Carlo mode too.
+    // 100 W, 1 % coating absorptance → 1 W heat (MC estimate, ±5σ of a binomial with 20k rays).
+    let els = json!([laser(100.0, 2.0, json!({"type": "cw"})),
+        window(10.0, 3.0, json!({"type": "ideal", "reflectance": 0.0, "absorptance": 0.01}), Value::Null)]);
+    let s: Scene = serde_json::from_value(json!({ "ambient": "Vacuum", "elements": els,
+        "settings": { "rays_per_source": 20000, "mode": "monte_carlo", "wave": {"enabled": false} } })).unwrap();
+    let r = engine::simulate(&s).unwrap();
+    let t = r.safety.thermal_lens.iter().find(|t| t.element_id == "W").expect("thermal lens reported in MC mode");
+    let sigma = 100.0 * (0.01f64 * 0.99 / 20000.0).sqrt();
+    approx(t.heat_w, 1.0, 5.0 * sigma, "MC absorbed heat");
+}
+
+#[test]
+fn thermal_lens_uses_wavelength_of_its_beam() {
+    // Regression: two lasers; only the 532 nm one passes the absorbing window. The OPD in
+    // waves must use 532 nm, not the first source's wavelength.
+    let mut ir = laser(1.0, 1.0, json!({"type": "cw"}));
+    ir["id"] = json!("IR");
+    ir["position"] = json!([0.0, 100.0, 0.0]);
+    let mut green = laser(100.0, 2.0, json!({"type": "cw"}));
+    green["id"] = json!("G");
+    green["spectrum"] = json!({ "kind": "monochromatic", "wl_nm": 532.0 });
+    let r = sim(json!([ir, green, window(10.0, 3.0, json!({"type": "ideal", "reflectance": 0.0, "absorptance": 0.01}), Value::Null)]));
+    let t = r.safety.thermal_lens.iter().find(|t| t.element_id == "W").unwrap();
+    let (k, dndt) = (1.38, 1.0e-5);
+    approx(t.opd_waves, t.heat_w * dndt / (2.0 * PI * k) / 0.532e-6, 1e-9, "OPD in waves at 532 nm");
+}

@@ -61,6 +61,8 @@ export function safetyCsv(r: SimResult, els: Element[]): string {
   for (const d of s.damage) out.push(row([`LIDT ${d.kind}`, d.source_id, nameOf(els, d.element_id), d.surface, d.value, d.threshold, d.unit, d.ratio, d.level, d.note]));
   for (const b of s.b_integral) out.push(row(["B-integral", b.source_id, "", "", b.total_rad, 1, "rad", b.total_rad, b.level, b.contributions.map(([k, v]) => `${k}: ${v.toExponential(3)}`).join("; ")]));
   for (const t of s.thermal_lens) out.push(row(["thermal lens", "", nameOf(els, t.element_id), "", t.focal_length_mm ?? NaN, "", "mm (f)", t.opd_waves ?? NaN, t.level, `${t.heat_w} W absorbed; ${t.note}`]));
+  for (const g of s.ghosts?.foci ?? []) out.push(row([g.element_id ? (g.main_beam ? "bulk (main beam)" : "bulk (ghost)") : "air (ghost)", g.source_id, g.element_id ? nameOf(els, g.element_id) : "air", `${g.path} @ (${g.pos.map((x) => x.toFixed(3)).join(", ")}) mm`, g.intensity_w_cm2, g.threshold_w_cm2 ?? NaN, "W/cm²", g.ratio ?? NaN, g.level, `power fraction ${g.power_fraction.toExponential(3)}; ${g.note}`]));
+  for (const d of s.ghosts?.damage ?? []) out.push(row([`LIDT ${d.kind} (ghost)`, d.source_id, nameOf(els, d.element_id), d.surface, d.value, d.threshold, d.unit, d.ratio, d.level, d.note]));
   return out.join("\n");
 }
 

@@ -143,6 +143,26 @@ pub struct Material {
     /// Second-order nonlinear susceptibility (crystals).
     #[serde(default)]
     pub chi2: Option<Chi2>,
+    /// Published bulk (internal) laser-damage thresholds, one per measured wavelength.
+    #[serde(default)]
+    pub bulk_lidt: Vec<BulkLidt>,
+}
+
+/// Bulk laser-induced damage threshold as peak irradiance (the ns-regime criterion: Smith &
+/// Do, Appl. Opt. 47, 4812 (2008) find intrinsic bulk breakdown at fixed irradiance, with no
+/// fluence or induction-time dependence). Values quoted as fluence F are converted for a
+/// Gaussian temporal pulse: I = F / (τ_FWHM·√(π/(4 ln 2))) = F / (1.0645 τ).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BulkLidt {
+    pub intensity_w_cm2: f64,
+    /// Pulse duration of the measurement (FWHM, s).
+    pub pulse_s: f64,
+    pub wl_nm: f64,
+    /// Measured with a single-longitudinal-mode (seeded) laser.
+    #[serde(default)]
+    pub slm: bool,
+    #[serde(default)]
+    pub source: String,
 }
 
 /// χ⁽²⁾ tensor of a uniaxial crystal (contracted dᵢⱼ, pm/V).
@@ -235,6 +255,7 @@ fn mat(name: &str, cat: &str, d: Dispersion, range: [f64; 2], source: &str) -> M
         n2_m2_w: None,
         dn_dt: None,
         chi2: None,
+        bulk_lidt: vec![],
         category: cat.into(),
     }
 }
@@ -260,6 +281,7 @@ pub fn catalog() -> Vec<Material> {
             n2_m2_w: None,
             dn_dt: None,
             chi2: None,
+            bulk_lidt: vec![],
         },
         mat("Air", "ambient", Dispersion::Air, [0.23, 1.69], "Peck & Reeder, JOSA 62, 958 (1972); dry air 15 °C, 101.325 kPa"),
         mat(
@@ -366,6 +388,7 @@ pub fn catalog() -> Vec<Material> {
             n2_m2_w: None,
             dn_dt: None,
             chi2: Some(chi2),
+            bulk_lidt: vec![],
         });
     };
     nl(
@@ -407,7 +430,7 @@ pub fn catalog() -> Vec<Material> {
         ("Aluminium", tab(&AL_RAKIC), [0.15, 25.0], "Rakić, Appl. Opt. 34, 4755 (1995), via refractiveindex.info (CC0)", thermal(2700.0, 897.0, 237.0, 0.05, 660.3)),
     ];
     for (name, d, range, src, th) in measured {
-        v.push(Material { name: name.into(), dispersion: d, extraordinary: None, absorption: None, thermal: th, range_um: Some(range), source: src.into(), category: "metal".into(), relative_to_air: false, n2_m2_w: None, dn_dt: None, chi2: None });
+        v.push(Material { name: name.into(), dispersion: d, extraordinary: None, absorption: None, thermal: th, range_um: Some(range), source: src.into(), category: "metal".into(), relative_to_air: false, n2_m2_w: None, dn_dt: None, chi2: None, bulk_lidt: vec![] });
     }
     let rakic = "Rakić et al., Appl. Opt. 37, 5271 (1998), Lorentz–Drude fit (few-% accuracy; use for IR beyond tabulated data)";
     let metals: [(&str, f64, f64, f64, Vec<[f64; 3]>); 3] = [
@@ -441,6 +464,7 @@ pub fn catalog() -> Vec<Material> {
             n2_m2_w: None,
             dn_dt: None,
             chi2: None,
+            bulk_lidt: vec![],
         });
     }
 
@@ -459,6 +483,7 @@ pub fn catalog() -> Vec<Material> {
             n2_m2_w: None,
             dn_dt: None,
             chi2: None,
+            bulk_lidt: vec![],
         });
     };
     uni(
@@ -489,6 +514,34 @@ pub fn catalog() -> Vec<Material> {
         [0.2, 7.0],
         "Dodge, Appl. Opt. 23, 1980 (1984)",
     );
+
+    // Bulk laser-damage thresholds (peak irradiance; see `BulkLidt`). Intrinsic,
+    // self-focusing-corrected values where they exist; others as published. Unset where no
+    // published value was found (CaF₂ at ns, N-SF11 and other dense flints, calcite).
+    let fl = |f_j_cm2: f64, tau: f64| f_j_cm2 / (1.0645 * tau);
+    let bulk = |v: &mut Vec<Material>, name: &str, l: Vec<BulkLidt>| {
+        if let Some(m) = v.iter_mut().find(|m| m.name == name) {
+            m.bulk_lidt = l;
+        }
+    };
+    let b = |i: f64, tau: f64, wl: f64, slm: bool, src: &str| BulkLidt { intensity_w_cm2: i, pulse_s: tau, wl_nm: wl, slm, source: src.into() };
+    bulk(&mut v, "Fused Silica", vec![b(4.75e11, 8e-9, 1064.0, true, "Smith & Do, Appl. Opt. 47, 4812 (2008): 4.75 ± 0.25 kW/µm², 1-on-1, SLM, self-focusing corrected")]);
+    bulk(&mut v, "N-BK7", vec![b(fl(4125.0, 8e-9), 8e-9, 1064.0, true, "Kimmel, Do & Smith, Proc. SPIE 8190, 81900Z (2011): 4125 J/cm² 1-on-1, SLM, self-focusing corrected")]);
+    bulk(&mut v, "Crystal Quartz", vec![
+        b(1.32e11, 21e-9, 1064.0, false, "Merkle, Bass & Swimm, NBS Spec. Publ. 669, 50 (1984): 132 GW/cm², 1-on-1 (not self-focusing corrected)"),
+        b(1.02e11, 15e-9, 532.0, false, "Merkle, Bass & Swimm, NBS Spec. Publ. 669, 50 (1984): 102 GW/cm², 1-on-1 (not self-focusing corrected)"),
+    ]);
+    bulk(&mut v, "Sapphire", vec![b(fl(129.0, 5e-9), 5e-9, 532.0, false, "Bussière et al., Appl. Opt. 51, 7826 (2012): 129 J/cm², 1-on-1")]);
+    bulk(&mut v, "BBO", vec![
+        b(4.5e9, 9e-9, 1064.0, false, "Kouta, Appl. Opt. 38, 545 (1999): 4.5 GW/cm², 8–10 ns, 10 Hz S-on-1"),
+        b(2.3e9, 9e-9, 532.0, false, "Kouta, Appl. Opt. 38, 545 (1999): 2.3 GW/cm², 8–10 ns, 10 Hz S-on-1"),
+        b(0.9e9, 9e-9, 355.0, false, "Kouta, Appl. Opt. 38, 545 (1999): 0.9 GW/cm², 8–10 ns, 10 Hz S-on-1"),
+        b(0.3e9, 9e-9, 266.0, false, "Kouta, Appl. Opt. 38, 545 (1999): 0.3 GW/cm², 8–10 ns, 10 Hz S-on-1"),
+    ]);
+    bulk(&mut v, "KDP", vec![
+        b(fl(20.0, 3e-9), 3e-9, 1064.0, false, "Rainer, Atherton & De Yoreo, Proc. SPIE 1848, 46 (1993): production KDP survives > 20 J/cm² (lower bound, defect-limited)"),
+        b(fl(15.0, 3e-9), 3e-9, 355.0, false, "Rainer, Atherton & De Yoreo, Proc. SPIE 1848, 46 (1993): production KDP survives > 15 J/cm² (lower bound, defect-limited)"),
+    ]);
     v
 }
 

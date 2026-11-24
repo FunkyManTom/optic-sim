@@ -8,7 +8,27 @@ type Tab = "power" | "detectors" | "beam" | "wave" | "thermal" | "safety" | "con
 
 const lvlClass = (l: string) => (l === "ok" ? "lvl-ok" : l === "caution" || l === "noticeable" ? "lvl-caution" : l === "unknown" ? "muted" : "lvl-bad");
 
-export default function Results({ result, elements, selected, onSelect }: { result: SimResult | null; elements: Element[]; selected: string | null; onSelect: (id: string) => void }) {
+/** Show element names instead of internal ids in engine messages. */
+export function withNames(w: string, elements: Element[]): string {
+  let out = w;
+  for (const e of [...elements].sort((a, b) => b.id.length - a.id.length)) if (e.name && out.includes(e.id)) out = out.split(e.id).join(e.name);
+  return out;
+}
+
+type Locate = (pos: [number, number, number] | null, id: string | null) => void;
+
+/** Location and element mentioned in a warning: "(x, y, z) mm" and an element name or id. */
+function warningTarget(w: string, elements: Element[]): { pos: [number, number, number] | null; id: string | null } {
+  const m = w.match(/\((-?[\d.e+-]+), (-?[\d.e+-]+), (-?[\d.e+-]+)\) mm/);
+  const pos = m ? ([Number(m[1]), Number(m[2]), Number(m[3])] as [number, number, number]) : null;
+  // a mentioned name beats a mentioned id (sources are referred to by id); among names the
+  // longest wins ("L1" must not match inside "L12")
+  const byName = [...elements].filter((e) => e.name && w.includes(e.name)).sort((a, b) => b.name.length - a.name.length)[0];
+  const hit = byName ?? elements.find((e) => w.includes(e.id));
+  return { pos, id: hit?.id ?? null };
+}
+
+export default function Results({ result, elements, selected, onSelect, onLocate }: { result: SimResult | null; elements: Element[]; selected: string | null; onSelect: (id: string) => void; onLocate?: Locate }) {
   const [tab, setTab] = useState<Tab>("power");
   const [log, setLog] = useState(false);
   const [detMode, setDetMode] = useState<"ray" | "wave">("wave");
@@ -26,7 +46,9 @@ export default function Results({ result, elements, selected, onSelect }: { resu
   const wd = selDet ? result.wave.detectors.find((w) => w.id === selDet.id) : undefined;
   const mode = wd ? detMode : "ray";
   const sf = result.safety;
-  const safetyBad = sf ? sf.damage.filter((d) => d.level !== "ok").length + sf.b_integral.filter((b) => b.level !== "ok").length + sf.thermal_lens.filter((t) => t.level !== "ok" && t.level !== "unknown").length : 0;
+  const gh = sf?.ghosts;
+  const ghostBad = gh ? gh.foci.filter((f) => ["caution", "likely", "damage likely"].includes(f.level)).length + gh.damage.filter((d) => d.level !== "ok").length : 0;
+  const safetyBad = sf ? sf.damage.filter((d) => d.level !== "ok").length + sf.b_integral.filter((b) => b.level !== "ok").length + sf.thermal_lens.filter((t) => t.level !== "ok" && t.level !== "unknown").length + ghostBad : 0;
   const tabs: [Tab, string][] = [["power", "Power budget"], ["detectors", `Detectors (${dets.length})`], ["beam", `Beam caustic${result.caustics.some((c) => c.breakdown && c.breakdown.level !== "ok") ? " ⚡" : ""}`], ["wave", `Wave paths (${result.wave.paths.length})`], ["thermal", `Thermal (${result.thermal.length})`], ["safety", `Safety${safetyBad ? ` 🔥${safetyBad}` : ""}`], ["conversion", `Conversion (${result.conversions?.length ?? 0})`], ["log", `Log${result.warnings.length ? ` ⚠${result.warnings.length}` : ""}`]];
 
   return (
@@ -228,6 +250,54 @@ export default function Results({ result, elements, selected, onSelect }: { resu
                 </tbody>
               </table>
             )}
+            <h4>Ghost foci &amp; bulk damage</h4>
+            {!gh ? <div className="muted small">No ghost analysis in this result.</div> : (
+              <>
+                <div className="muted small">
+                  {gh.paths_analysed} ghost path{gh.paths_analysed === 1 ? "" : "s"} analysed (≥ {fmt(gh.min_power, 2)} of the source power{gh.paths_found > gh.paths_analysed ? `, strongest ${gh.paths_analysed} of ${gh.paths_found}` : ""}{gh.truncated ? ", search truncated" : ""}). For each path and medium the peak irradiance (second-moment Gaussian estimate) is shown; inside optics the main beam is included. Hover a row for the threshold source.
+                </div>
+                {gh.foci.length === 0 ? <div className="muted small">No laser path to analyse.</div> : (
+                  <table className="tbl">
+                    <thead><tr><th>Source</th><th>Path</th><th>Where</th><th>Power</th><th>w (1/e²)</th><th>Peak irradiance</th><th>Fluence</th><th>of threshold</th><th>Level</th></tr></thead>
+                    <tbody>
+                      {gh.foci.slice(0, 40).map((f, i) => {
+                        const r = f.ratio;
+                        const lv = f.level === "likely" || f.level === "damage likely" ? "bad" : f.level === "unchecked" ? "unknown" : f.level;
+                        return (
+                          <tr key={i} className="click" onClick={() => (onLocate ? onLocate(f.pos, f.element_id) : f.element_id && onSelect(f.element_id))} title={`${f.note}\n(click: show on the table)`}>
+                            <td>{name(f.source_id)}</td>
+                            <td className="small">{f.path}</td>
+                            <td className="small">{f.element_id ? `inside ${name(f.element_id)} (${f.medium})` : "air"} {f.is_focus ? "· focus" : ""}<br />({fmt(f.pos[0], 4)}, {fmt(f.pos[1], 4)}, {fmt(f.pos[2], 4)}) mm</td>
+                            <td>{fmt(f.power_fraction, 3)}</td>
+                            <td>{f.w_major_mm < 0.1 ? `${fmt(f.w_major_mm * 1e3, 3)} × ${fmt(f.w_minor_mm * 1e3, 3)} µm` : `${fmt(f.w_major_mm, 3)} × ${fmt(f.w_minor_mm, 3)} mm`}</td>
+                            <td>{fmt(f.intensity_w_cm2, 3)} W/cm²</td>
+                            <td>{f.fluence_j_cm2 != null ? `${fmt(f.fluence_j_cm2, 3)} J/cm²` : "–"}</td>
+                            <td>{r != null ? <><Bar f={Math.min(1, r)} color={r >= 1 ? "var(--bad)" : r >= 0.5 ? "var(--warn)" : "var(--ok)"} /> {fmt(100 * r, 3)} %</> : "–"}</td>
+                            <td className={lvlClass(lv)}>{f.level}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                )}
+                {gh.foci.length > 40 && <div className="muted small">{gh.foci.length - 40} more rows (all in the results JSON export).</div>}
+                {gh.damage.length > 0 && (
+                  <table className="tbl">
+                    <thead><tr><th>Source</th><th>Surface (ghost)</th><th>Check</th><th>Value</th><th>Scaled LIDT</th><th>of LIDT</th><th>Level</th></tr></thead>
+                    <tbody>
+                      {[...gh.damage].sort((a, b) => b.ratio - a.ratio).map((d, i) => (
+                        <tr key={i} className="click" onClick={() => onSelect(d.element_id)} title={d.note}>
+                          <td>{name(d.source_id)}</td><td>{d.surface}</td><td>{d.kind}</td><td>{fmt(d.value, 4)} {d.unit}</td><td>{fmt(d.threshold, 4)} {d.unit}</td>
+                          <td><Bar f={Math.min(1, d.ratio)} color={d.ratio >= 1 ? "var(--bad)" : d.ratio >= 0.5 ? "var(--warn)" : "var(--ok)"} /> {fmt(100 * d.ratio, 3)} %</td>
+                          <td className={lvlClass(d.level === "damage likely" ? "bad" : d.level)}>{d.level}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+                <div className="muted small">Air: breakdown thresholds as for the main beam. Bulk: peak irradiance vs the element's override or the material's published threshold (1–100 ns pulses, nearest measured λ within 1.5×; ÷4 for unseeded lasers). Ghost foci use first-order optics, so for aberrated ghosts they are upper estimates.</div>
+              </>
+            )}
             <h4>Beam tubes</h4>
             {!result.tubes?.length ? <div className="muted small">No beam tube in the scene.</div> : (
               <>
@@ -318,7 +388,11 @@ export default function Results({ result, elements, selected, onSelect }: { resu
         {tab === "log" && (
           <div>
             {result.warnings.length === 0 && <div className="muted">No warnings.</div>}
-            {result.warnings.map((w, i) => <div key={i} className="warn">⚠ {w}</div>)}
+            {result.warnings.map((w, i) => {
+              const t = warningTarget(w, elements);
+              const can = !!(onLocate && (t.pos || t.id));
+              return <div key={i} className={`warn${can ? " clickable" : ""}`} title={can ? "Show on the table" : undefined} onClick={() => can && onLocate!(t.pos, t.id)}>⚠ {withNames(w, elements)}</div>;
+            })}
             <h4>Colour legend</h4>
             <div className="legend">{[405, 450, 488, 532, 589, 633, 700, 1064].map((n) => { const [r, g, b] = wavelengthRGB(n); return <span key={n}><i style={{ background: `rgb(${r * 255},${g * 255},${b * 255})` }} />{n} nm</span>; })}</div>
             <div className="muted small">Ray brightness ∝ √(power fraction). Infrared is drawn magenta, UV violet-grey.</div>

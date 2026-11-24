@@ -99,7 +99,7 @@ fn aperture_crossings(world: &World, a: Vec3, d: Vec3, len: f64) -> Vec<(f64, us
             v.push((t, si, a + d * t));
         }
     }
-    v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+    v.sort_by(|x, y| x.0.total_cmp(&y.0));
     v
 }
 
@@ -604,7 +604,7 @@ fn field_at(f: &Field, p: Vec3) -> CVec3 {
 // ------------------------------------------------------------------------------------------
 
 /// Nearest hit restricted to one element's surfaces and meshes.
-fn nearest_in(world: &World, el: &ElemInfo, pos: Vec3, dir: Vec3) -> Option<(f64, usize, Vec3)> {
+pub(crate) fn nearest_in(world: &World, el: &ElemInfo, pos: Vec3, dir: Vec3) -> Option<(f64, usize, Vec3)> {
     let mut best: Option<(f64, usize, Vec3)> = None;
     let mut best_t = f64::INFINITY;
     let mut ts = [0.0; 2];
@@ -1079,23 +1079,43 @@ fn aperture_step(world: &World, f: &mut Field, surf: usize, ff: &Ffts) {
         }
     }
     let _ = ff;
-    let mut keep = vec![true; n * n];
+    // Area-weighted mask: each sample transmits the fraction of its pixel that lies in the
+    // opening (4×4 sub-samples). A binary centre test misjudges the edge area by ~d/D, which
+    // biases the transmitted power by percents for openings spanning ~64 samples. The amplitude
+    // is scaled by √coverage so that the transmitted power equals the open area.
+    const SUB: usize = 4;
+    let d = s.frame.to_local_dir(f.dir);
+    let blocked = |p: Vec3| -> bool {
+        let o = s.frame.to_local_point(p);
+        let t = if d.z.abs() > 1e-12 { -o.z / d.z } else { 0.0 };
+        let q = o + d * t;
+        outer.contains(q) && !hole.contains(q)
+    };
     for iy in 0..n {
         for ix in 0..n {
-            let p = f.origin + f.u[0] * f.coord(ix, 0) + f.u[1] * f.coord(iy, 1);
-            let o = s.frame.to_local_point(p);
-            let d = s.frame.to_local_dir(f.dir);
-            let t = if d.z.abs() > 1e-12 { -o.z / d.z } else { 0.0 };
-            let q = o + d * t;
-            if outer.contains(q) && !hole.contains(q) {
-                keep[iy * n + ix] = false;
+            let c0 = f.origin + f.u[0] * f.coord(ix, 0) + f.u[1] * f.coord(iy, 1);
+            // fast path: centre and the four pixel corners agree
+            let corner = |sx: f64, sy: f64| blocked(c0 + f.u[0] * (sx * f.d[0]) + f.u[1] * (sy * f.d[1]));
+            let b0 = blocked(c0);
+            if [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].iter().all(|&(a, b)| corner(a, b) == b0) {
+                if b0 {
+                    f.e[0][iy * n + ix] = c(0.0, 0.0);
+                    f.e[1][iy * n + ix] = c(0.0, 0.0);
+                }
+                continue;
             }
-        }
-    }
-    for k in 0..n * n {
-        if !keep[k] {
-            f.e[0][k] = c(0.0, 0.0);
-            f.e[1][k] = c(0.0, 0.0);
+            let mut open = 0usize;
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let (a, b) = ((sx as f64 + 0.5) / SUB as f64 - 0.5, (sy as f64 + 0.5) / SUB as f64 - 0.5);
+                    if !corner(a, b) {
+                        open += 1;
+                    }
+                }
+            }
+            let t = (open as f64 / (SUB * SUB) as f64).sqrt();
+            f.e[0][iy * n + ix] *= t;
+            f.e[1][iy * n + ix] *= t;
         }
     }
     let p_after = f.power();
@@ -1567,7 +1587,7 @@ pub fn run(world: &World, scene: &Scene, escape_len: f64, cancel: &(dyn Fn() -> 
             .collect();
         // only paths that reach a detector with wave optics enabled
         paths.retain(|p| p.steps.iter().any(|s| matches!(s, PStep::Probe { det, .. } | PStep::Detector { det, .. } if world.detectors[*det].wave)));
-        paths.sort_by(|a, b| b.power.partial_cmp(&a.power).unwrap());
+        paths.sort_by(|a, b| b.power.total_cmp(&a.power));
         if paths.len() > ws.max_paths {
             report.warnings.push(format!("{}: {} beam paths found, only the {} strongest are propagated coherently", src.id, paths.len(), ws.max_paths));
             paths.truncate(ws.max_paths);

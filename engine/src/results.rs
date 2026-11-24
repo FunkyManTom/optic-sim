@@ -122,6 +122,8 @@ pub struct SimResult {
     pub safety: crate::safety::SafetyReport,
     /// Frequency conversion in nonlinear crystals.
     pub conversions: Vec<crate::convert::ConversionReport>,
+    /// Paraxial focal lengths and focal points of the elements (for display).
+    pub paraxial: Vec<crate::paraxial::ElementParaxial>,
 }
 
 pub fn simulate(scene: &Scene) -> Result<SimResult, String> {
@@ -307,10 +309,21 @@ pub fn simulate_cancellable(scene: &Scene, cancel: &(dyn Fn() -> bool + Sync)) -
         }
     }
 
+    // focal data at the wavelength of the beam that reaches each element
+    let wl_default = world.sources.first().map_or(0.5876, |s| s.mean_wl_um);
+    let paraxial = crate::paraxial::compute(&world, &|id: &str| {
+        caustics.iter().find(|c| c.surfaces.iter().any(|sb| sb.element_id == id)).map_or(wl_default, |c| c.wavelength_nm * 1e-3)
+    });
     lap("caustics", &mut phases);
-    let safety = crate::safety::check(scene, &world, &acc, &caustics);
+    let mut safety = crate::safety::check(scene, &world, &acc, &caustics);
     lap("safety", &mut phases);
     warnings.extend(safety.warnings.iter().cloned());
+    safety.ghosts = crate::ghost::analyse(scene, &world, &caustics, scene.settings.caustic_step_mm, (0.25 * extent).max(50.0), cancel);
+    if cancel() {
+        return Err("cancelled".into());
+    }
+    lap("ghost foci", &mut phases);
+    warnings.extend(safety.ghosts.warnings.iter().cloned());
     let wave = crate::wave::run(&world, scene, (0.25 * extent).max(50.0), cancel);
     lap("wave optics", &mut phases);
     if wave.cancelled || cancel() {
@@ -387,5 +400,6 @@ pub fn simulate_cancellable(scene: &Scene, cancel: &(dyn Fn() -> bool + Sync)) -
         wave,
         safety,
         conversions,
+        paraxial,
     })
 }

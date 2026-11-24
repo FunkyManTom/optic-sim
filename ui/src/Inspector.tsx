@@ -1,12 +1,12 @@
 // Property editor for the selected element, plus physics helpers.
 import { useEffect, useState, type ReactNode } from "react";
-import type { Angular, Coating, Element, Lidt, Emission, Emitter, GratingModel, Hole, MaterialInfo, Polarization, Spectrum, StackSurface, ThermalMaterialInfo, TubeSegment } from "./types";
+import type { Angular, Coating, CoatingInfo, Element, ElementParaxial, SimResult, Lidt, Emission, Emitter, GratingModel, Hole, MaterialInfo, Polarization, Spectrum, StackSurface, ThermalMaterialInfo, TubeSegment } from "./types";
 import { api, indexAt } from "./api";
 import { LineChart } from "./charts";
 import { fmt, toWorld, tubeStations } from "./geom";
 import { KIND_LABEL } from "./presets";
 
-export interface Catalog { optical: MaterialInfo[]; thermal: ThermalMaterialInfo[] }
+export interface Catalog { optical: MaterialInfo[]; thermal: ThermalMaterialInfo[]; coatings?: CoatingInfo[] }
 
 function parseNum(s: string): number | null {
   const t = s.trim().toLowerCase();
@@ -27,11 +27,29 @@ export function Num({ label, unit, value, onChange, title, min }: { label: strin
     else setTxt(show(value));
   };
   const bad = parseNum(txt) === null;
+  // wheel / ↑↓ while focused: step by one unit of the second significant digit
+  // (Shift ×10, Alt ÷10); commits immediately
+  const step = (dir: number, ev: { shiftKey: boolean; altKey: boolean }) => {
+    const v = parseNum(txt);
+    if (v === null || !isFinite(v)) return;
+    let st = v === 0 ? 1 : Math.pow(10, Math.floor(Math.log10(Math.abs(v))) - 1);
+    if (ev.shiftKey) st *= 10;
+    if (ev.altKey) st /= 10;
+    const n = Math.round((v + dir * st) / st) * st;
+    const nv = Number(n.toPrecision(12));
+    if (min !== undefined && nv < min) return;
+    setTxt(show(nv));
+    onChange(nv);
+  };
   return (
     <label className="field" title={title}>
       <span>{label}</span>
       <input className={bad ? "bad" : ""} value={txt} onFocus={() => setFocus(true)} onBlur={() => { setFocus(false); commit(); }}
-        onChange={(e) => setTxt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+        onWheel={(e) => { if (focus) { e.preventDefault(); step(e.deltaY < 0 ? 1 : -1, e); } }}
+        onChange={(e) => setTxt(e.target.value)} onKeyDown={(e) => {
+          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          else if (e.key === "ArrowUp" || e.key === "ArrowDown") { e.preventDefault(); step(e.key === "ArrowUp" ? 1 : -1, e); }
+        }} />
       <em>{unit}</em>
     </label>
   );
@@ -202,8 +220,21 @@ function CoatingEditor({ title, c, onChange, cat, substrate, aoi }: { title: str
   const [range, setRange] = useState<[number, number]>([350, 1200]);
   const [aoiV, setAoi] = useState(aoi);
   const [err, setErr] = useState("");
-  const types: [Coating["type"], string][] = [["none", "Uncoated (Fresnel)"], ["quarter_wave_ar", "Single-layer λ/4 AR"], ["stack", "Multilayer stack formula"], ["layers", "Explicit layers"], ["metal", "Metal film"], ["ideal", "Idealised R/A"]];
+  const types: [Coating["type"], string][] = [["none", "Uncoated (Fresnel)"], ["quarter_wave_ar", "Single-layer λ/4 AR"], ["stack", "Multilayer stack formula"], ["layers", "Explicit layers"], ["metal", "Metal film"], ["ideal", "Idealised R/A"], ["tabulated", "Measured (vendor data)"]];
+  const lib = cat.coatings ?? [];
+  const pickLib = async (id: string) => {
+    try {
+      setErr("");
+      const d = await api.coating(id);
+      onChange({ type: "tabulated", ...d });
+    } catch (e) { setErr(String(e)); }
+  };
   const change = (t: Coating["type"]) => {
+    if (t === "tabulated") {
+      if (lib.length) pickLib(lib[0].id);
+      else setErr("The coating library is empty — download the vendor data (dialog on start-up) or check the server's coatings folder.");
+      return;
+    }
     const m: Record<string, Coating> = {
       none: { type: "none" },
       quarter_wave_ar: { type: "quarter_wave_ar", material: "MgF2 (film)", design_nm: 550 },
@@ -268,6 +299,39 @@ function CoatingEditor({ title, c, onChange, cat, substrate, aoi }: { title: str
           )}
         </>
       )}
+      {c.type === "tabulated" && (() => {
+        const info = lib.find((l) => l.label === c.name);
+        const origin = (q: 0 | 1) => (c.n_eff ? "set here" : info ? info.n_eff_origin[q] : "?");
+        return (
+          <>
+            <Sel label="Coating" value={info?.id ?? "__scene"} options={[...(info ? [] : [["__scene", `${c.name} (embedded in scene)`] as [string, string]]), ...lib.map((l) => [l.id, l.label] as [string, string])]}
+              onChange={(id) => id !== "__scene" && pickLib(id)} />
+            <div className="muted small">
+              {c.kind === "metal" ? "Metal film: opaque, A = 1 − R." : "Dielectric: T = 1 − R unless measured."} Measured at {[...new Set(c.curves.map((k) => k.aoi_deg))].sort((a, b) => a - b).map((a) => `${a}°`).join(", ")}
+              {info ? `, ${fmt(info.wl_range_nm[0], 4)}–${fmt(info.wl_range_nm[1], 4)} nm` : ""}. Source: {c.source || "–"}
+            </div>
+            {c.kind === "metal" ? (
+              <div className="muted small">Angles between the measured ones are interpolated; beyond them the curve is scaled by the Fresnel ratio of bulk {c.fresnel_metal ?? "metal"} (overcoat neglected).</div>
+            ) : (
+              <>
+                <Check label="Set n_eff (angle shift)" value={!!c.n_eff} onChange={(on) => onChange({ ...c, n_eff: on ? (info?.n_eff ?? [1.7, 1.7]) : null })} />
+                {c.n_eff ? (
+                  <div className="row2">
+                    <Num label="n_eff s" value={c.n_eff[0]} min={1} onChange={(v) => onChange({ ...c, n_eff: [v, c.n_eff![1]] })} />
+                    <Num label="n_eff p" value={c.n_eff[1]} min={1} onChange={(v) => onChange({ ...c, n_eff: [c.n_eff![0], v] })} />
+                  </div>
+                ) : (
+                  <div className="muted small">
+                    n_eff {info ? `${fmt(info.n_eff[0], 3)} (s, ${origin(0)}) / ${fmt(info.n_eff[1], 3)} (p, ${origin(1)})` : "fitted from two angles where possible, else 1.7 (assumed)"}
+                    {info?.n_eff_note.filter(Boolean).map((n, i) => <div key={i}>fit rejected ({i === 0 ? "s" : "p"}): {n}</div>)}
+                  </div>
+                )}
+                <div className="muted small">Other angles: blue shift λ(θ) = λ₀√(1 − sin²θ/n_eff²), interpolated between measured angles. A warning is raised when a beam meets the coating &gt; 5° outside the measured range.</div>
+              </>
+            )}
+          </>
+        );
+      })()}
       {c.type === "ideal" && (
         <>
           <Num label="Reflectance R" value={c.reflectance} min={0} onChange={(v) => onChange({ ...c, reflectance: Math.min(1, v) })} />
@@ -355,9 +419,9 @@ function GratingEditor({ m, onChange }: { m: GratingModel; onChange: (m: Grating
 
 // ---------------- helpers ----------------
 
-function LensHelper({ e, set }: { e: Extract<Element, { kind: "lens" }>; set: (p: Partial<Element>) => void }) {
-  const [f, setF] = useState(100);
-  const [wl, setWl] = useState(587.6);
+function LensHelper({ e, set, f0, wl0 }: { e: Extract<Element, { kind: "lens" }>; set: (p: Partial<Element>) => void; f0?: number; wl0?: number }) {
+  const [f, setF] = useState(f0 != null ? Math.round(f0 * 1e3) / 1e3 : 100);
+  const [wl, setWl] = useState(wl0 != null ? Math.round(wl0 * 1e3) / 1e3 : 587.6);
   const [shape, setShape] = useState<"plano" | "bi">("plano");
   const [info, setInfo] = useState("");
   const apply = async () => {
@@ -423,10 +487,10 @@ function WaveplateHelper({ e, set }: { e: Extract<Element, { kind: "waveplate" }
 
 function LidtEditor({ l, onChange }: { l: Lidt | null | undefined; onChange: (l: Lidt | null) => void }) {
   const v = l ?? {};
-  const pulsed = v.pulsed ?? null, cw = v.cw ?? null;
+  const pulsed = v.pulsed ?? null, cw = v.cw ?? null, bulk = v.bulk ?? null;
   const set = (p: Partial<Lidt>) => {
     const n = { ...v, ...p };
-    onChange(n.pulsed || n.cw ? n : null);
+    onChange(n.pulsed || n.cw || n.bulk ? n : null);
   };
   return (
     <Group title="Damage threshold (LIDT)">
@@ -446,6 +510,18 @@ function LidtEditor({ l, onChange }: { l: Lidt | null | undefined; onChange: (l:
         </div>
       )}
       <div className="muted small">Datasheet values (Thorlabs convention). Scaled to the beam's pulse length (∝√τ) and wavelength (∝λ) and compared with the peak fluence / power per 1/e² diameter on each surface — see Results → Safety.</div>
+      <Check label="Bulk threshold (override)" value={!!bulk} onChange={(on) => set({ bulk: on ? { intensity_w_cm2: 1e11, pulse_s: 8e-9, wl_nm: 1064, slm: false, source: "user" } : null })} />
+      {bulk && (
+        <>
+          <div className="row3">
+            <Num label="Peak irradiance" unit="W/cm²" value={bulk.intensity_w_cm2} min={0} onChange={(x) => set({ bulk: { ...bulk, intensity_w_cm2: x } })} />
+            <Num label="at pulse" unit="s" value={bulk.pulse_s} onChange={(x) => set({ bulk: { ...bulk, pulse_s: x } })} />
+            <Num label="at λ" unit="nm" value={bulk.wl_nm} onChange={(x) => set({ bulk: { ...bulk, wl_nm: x } })} />
+          </div>
+          <Check label="Measured with a seeded (SLM) laser" value={!!bulk.slm} onChange={(x) => set({ bulk: { ...bulk, slm: x } })} />
+        </>
+      )}
+      <div className="muted small">Bulk (internal) damage: foci inside the glass — of the main beam and of ghosts — are compared by peak irradiance with this value, or else the material's published threshold, for 1–100 ns pulses. A threshold measured with a seeded laser is divided by 4 for unseeded sources (Smith &amp; Do 2008).</div>
     </Group>
   );
 }
@@ -488,10 +564,11 @@ function PhaseMatchHelper({ e, set }: { e: Extract<Element, { kind: "nonlinear_c
 
 // ---------------- main inspector ----------------
 
-export default function Inspector({ el, cat, onChange, onDelete, onDuplicate }: { el: Element; cat: Catalog; onChange: (p: Partial<Element>) => void; onDelete: () => void; onDuplicate: () => void }) {
+export default function Inspector({ el, cat, onChange, onDelete, onDuplicate, result, elements, error }: { el: Element; cat: Catalog; onChange: (p: Partial<Element>) => void; onDelete: () => void; onDuplicate: () => void; result?: SimResult | null; elements?: Element[]; error?: string | null }) {
   const set = (p: Partial<Element>) => onChange(p);
   const e = el;
   const pos = e.position;
+  const par = result?.paraxial?.find((q) => q.id === e.id);
   return (
     <div className="inspector">
       <div className="insp-head">
@@ -499,6 +576,9 @@ export default function Inspector({ el, cat, onChange, onDelete, onDuplicate }: 
         <button className="mini" onClick={onDuplicate} title="Duplicate (Ctrl+D)">Duplicate</button>
         <button className="mini danger" onClick={onDelete} title="Delete (Del)">Delete</button>
       </div>
+      {error && <div className="insp-error">⚠ {error.replace(/^.*?\): /, "")}</div>}
+      {par && <FocalInfo q={par} />}
+      {e.kind === "mirror" && result && <FoldHelper e={e} result={result} elements={elements ?? []} set={set} />}
       <Group title="Placement">
         <Text label="Name" value={e.name} onChange={(v) => set({ name: v })} />
         <Check label="Enabled" value={e.enabled} onChange={(v) => set({ enabled: v })} />
@@ -566,7 +646,7 @@ export default function Inspector({ el, cat, onChange, onDelete, onDuplicate }: 
             <Text label="Asphere 2 (A4, A6, …)" value={e.asph2.join(", ")} onChange={(v) => set({ asph2: v.split(/[,\s]+/).filter(Boolean).map(Number).filter(isFinite) })} />
             <Check label="Cylindrical (power in vertical plane)" value={e.cylindrical} onChange={(v) => set({ cylindrical: v })} />
           </Group>
-          <LensHelper e={e} set={set} />
+          <LensHelper e={e} set={set} f0={par?.efl_mm[0] ?? par?.efl_mm[1] ?? undefined} wl0={par?.wavelength_nm} />
           <CoatingEditor title="Coating, surface 1" c={e.coating1} onChange={(c) => set({ coating1: c })} cat={cat} substrate={e.material} aoi={0} />
           <CoatingEditor title="Coating, surface 2" c={e.coating2} onChange={(c) => set({ coating2: c })} cat={cat} substrate={e.material} aoi={0} />
         </>
@@ -876,6 +956,8 @@ function EmissionEditor({ em, avg, onChange }: { em: Emission; avg: number; onCh
             <Num label="≙ pulse energy" unit="J" value={avg / em.rep_rate_hz} onChange={(v) => onChange({ ...em, rep_rate_hz: v > 0 ? avg / v : em.rep_rate_hz })} title="Edit to set the repetition rate for the current average power" />
             <Sel label="Pulse shape" value={em.shape ?? "gaussian"} options={[["gaussian", "Gaussian"], ["sech2", "sech²"], ["square", "Flat-top"]]} onChange={(v) => onChange({ ...em, shape: v })} />
           </div>
+          <Check label="Single longitudinal mode (seeded)" value={!!em.single_longitudinal_mode} onChange={(v) => onChange({ ...em, single_longitudinal_mode: v })} />
+          <div className="muted small">Unseeded (multimode) Q-switched lasers have mode-beating spikes that lower bulk damage thresholds about 4× (Smith &amp; Do, Appl. Opt. 47, 4812 (2008)); leave unticked unless the laser is injection-seeded.</div>
           <div className="muted small">Peak power ≈ {fmt((k * avg) / em.rep_rate_hz / em.duration_s, 4)} W — used for the ionisation / breakdown check along the beam.</div>
         </>
       )}
@@ -938,5 +1020,68 @@ function AssemblyEditor({ e, set, cat }: { e: Extract<Element, { kind: "assembly
         ))}
       </Group>
     </>
+  );
+}
+
+
+/** Paraxial focal data of the element (engine trace through its real surfaces). */
+function FocalInfo({ q }: { q: ElementParaxial }) {
+  const same = q.efl_mm[0] != null && q.efl_mm[1] != null && Math.abs(q.efl_mm[0]! - q.efl_mm[1]!) < 1e-6 * Math.abs(q.efl_mm[0]!);
+  const axes = same ? [0] : [0, 1];
+  const v = (x: number | null) => (x == null ? "∞" : `${fmt(x, 5)} mm`);
+  return (
+    <div className="focal-info">
+      {axes.map((k) => (
+        <div key={k}>
+          {!same && <b>{k === 0 ? "x (horizontal): " : "y (vertical): "}</b>}
+          f = <b>{v(q.efl_mm[k])}</b> · BFL {v(q.bfl_mm[k])}{q.ffl_mm[k] != null ? ` · FFL ${v(q.ffl_mm[k])}` : ""}
+        </div>
+      ))}
+      <div className="muted small">at {fmt(q.wavelength_nm, 5)} nm (the beam reaching it) · F′ ◆ and F ◇ are drawn on the table; BFL/FFL from the last/first vertex, negative = virtual</div>
+    </div>
+  );
+}
+
+/** Mirror fold helper: yaw that sends the incoming main beam in a chosen direction. */
+function FoldHelper({ e, result, elements, set }: { e: Extract<Element, { kind: "mirror" }>; result: SimResult; elements: Element[]; set: (p: Partial<Element>) => void }) {
+  // incoming direction of the beam at this mirror, from the caustic chief path
+  let a: number | null = null;
+  for (const c of result.caustics) {
+    if (!c.surfaces.some((s) => s.element_id === e.id)) continue;
+    const pts = c.path_points;
+    let k = -1, best = Infinity;
+    pts.forEach((p, i) => { const d = Math.hypot(p[0] - e.position[0], p[1] - e.position[1]); if (d < best) { best = d; k = i; } });
+    if (k > 0) { a = Math.atan2(pts[k][1] - pts[k - 1][1], pts[k][0] - pts[k - 1][0]); break; }
+  }
+  const [target, setTarget] = useState("");
+  if (a == null) return null;
+  const toward = (b: number) => {
+    // fold yaw = atan2(sin a − sin b, cos a − cos b) (mirror normal bisects in- and outgoing beams)
+    const yaw = (Math.atan2(Math.sin(a!) - Math.sin(b), Math.cos(a!) - Math.cos(b)) * 180) / Math.PI;
+    set({ yaw: Math.round(yaw * 1000) / 1000, pitch: 0 });
+  };
+  const deg = (v: number) => `${fmt(((v * 180) / Math.PI + 360) % 360, 4)}°`;
+  return (
+    <Group title="Fold the beam (incoming direction from the last run)">
+      <div className="muted small">Beam arrives heading {deg(a)}. Send it toward:</div>
+      <div className="row-buttons">
+        <button className="mini" onClick={() => toward(0)}>→ +X</button>
+        <button className="mini" onClick={() => toward(Math.PI / 2)}>↑ +Y</button>
+        <button className="mini" onClick={() => toward(Math.PI)}>← −X</button>
+        <button className="mini" onClick={() => toward(-Math.PI / 2)}>↓ −Y</button>
+      </div>
+      <label className="field">
+        <span>element</span>
+        <select value={target} onChange={(ev) => {
+          setTarget(ev.target.value);
+          const t = elements.find((x) => x.id === ev.target.value);
+          if (t) toward(Math.atan2(t.position[1] - e.position[1], t.position[0] - e.position[0]));
+        }}>
+          <option value="">choose…</option>
+          {elements.filter((x) => x.id !== e.id).map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+        </select>
+        <em />
+      </label>
+    </Group>
   );
 }

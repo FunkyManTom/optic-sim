@@ -169,7 +169,7 @@ pub fn apply(world: &mut World, scene: &Scene, step_mm: f64, escape_len: f64, ca
                 }
             };
             let shg = matches!(proc_, Process::Shg { .. });
-            entries.sort_by(|a, b| b.sb.power_in.partial_cmp(&a.sb.power_in).unwrap());
+            entries.sort_by(|a, b| b.sb.power_in.total_cmp(&a.sb.power_in));
             let chosen: Vec<&Entry> = if shg {
                 entries.iter().take(1).collect()
             } else {
@@ -219,6 +219,19 @@ pub fn apply(world: &mut World, scene: &Scene, step_mm: f64, escape_len: f64, ca
             let mut chosen = chosen;
             if !shg && pa != pb && frac(chosen[0], pa) * frac(chosen[1], pb) < frac(chosen[1], pa) * frac(chosen[0], pb) {
                 chosen.swap(0, 1);
+            }
+            // an input mostly in the wrong polarisation converts little: say so explicitly
+            {
+                let need: Vec<(usize, Pol)> = if shg { if type_one { vec![(0, pa)] } else { vec![(0, pa), (0, pb)] } } else { vec![(0, pa), (1, pb)] };
+                for (i, pol) in need {
+                    let f = frac(chosen[i], pol);
+                    if world.sources[chosen[i].src].jones.is_some() && f < 0.5 {
+                        warnings.push(format!(
+                            "∿ {}: only {:.2} % of {} is {}-polarised as {} needs — rotate the input polarisation or the crystal about the beam (axis azimuth)",
+                            spec.id, 100.0 * f, world.sources[chosen[i].src].id, if pol == Pol::O { "ordinary (o)" } else { "extraordinary (e)" }, label
+                        ));
+                    }
+                }
             }
             let srcs: Vec<&SourceDef> = chosen.iter().map(|e| &world.sources[e.src]).collect();
             let peak = |i: usize| srcs[i].emission.peak_power(srcs[i].power);
@@ -279,7 +292,8 @@ pub fn apply(world: &mut World, scene: &Scene, step_mm: f64, escape_len: f64, ca
                 _ => Spectrum::Monochromatic { wl_nm: lam3 * 1e3 },
             };
             let emission = match (&srcs[0].emission, res.pulse_out_s) {
-                (Emission::Pulsed { rep_rate_hz, shape, .. }, Some(t)) => Emission::Pulsed { duration_s: t, rep_rate_hz: *rep_rate_hz, shape: *shape },
+                // a harmonic inherits the fundamental's longitudinal-mode content
+                (Emission::Pulsed { rep_rate_hz, shape, single_longitudinal_mode, .. }, Some(t)) => Emission::Pulsed { duration_s: t, rep_rate_hz: *rep_rate_hz, shape: *shape, single_longitudinal_mode: *single_longitudinal_mode },
                 (e, _) => e.clone(),
             };
             let label_short = if shg { "SHG" } else { "SFG" };

@@ -332,7 +332,7 @@ impl Cdf1D {
     }
     /// Sample exactly from the piecewise-linear density (solves the quadratic per bin).
     pub fn sample(&self, u: f64) -> f64 {
-        let i = match self.cdf.binary_search_by(|v| v.partial_cmp(&u).unwrap()) {
+        let i = match self.cdf.binary_search_by(|v| v.total_cmp(&u)) {
             Ok(i) => return self.x[i],
             Err(i) => i.clamp(1, self.x.len() - 1),
         };

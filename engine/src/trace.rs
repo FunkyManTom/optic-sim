@@ -67,6 +67,8 @@ pub struct Acc {
     pub rays: u64,
     pub segments_traced: u64,
     pub segs: Vec<Segment>,
+    /// Bound on `segs` (memory): settings.max_display_segments.
+    pub seg_cap: usize,
     pub launched: Vec<f64>,
 }
 
@@ -133,6 +135,7 @@ impl Acc {
             rays: 0,
             segments_traced: 0,
             segs: vec![],
+            seg_cap: usize::MAX,
             launched: vec![0.0; n_sources],
         }
     }
@@ -168,7 +171,9 @@ impl Acc {
         self.rays += o.rays;
         self.segments_traced += o.segments_traced;
         add(&mut self.launched, &o.launched);
+        self.seg_cap = self.seg_cap.min(o.seg_cap);
         self.segs.extend(o.segs);
+        self.segs.truncate(self.seg_cap);
         self
     }
 }
@@ -182,54 +187,122 @@ pub struct TraceCtx<'a> {
     pub wl_lo_um: f64,
     pub wl_hi_um: f64,
     pub escape_len: f64,
+    /// Checked every few thousand segments inside a ray tree, so that a pathological tree
+    /// (e.g. no power threshold in a resonator) cannot outlive the time limit.
+    pub cancel: &'a (dyn Fn() -> bool + Sync),
+    /// Display segments kept per accumulator (memory bound; results show at most this many).
+    pub max_segs: usize,
 }
 
 impl World {
-    /// Nearest valid intersection of the ray with any surface.
+    /// Nearest valid intersection of the ray with any surface. Elements are culled with the
+    /// bounding-volume hierarchy; equal distances resolve to the lower element index, exactly
+    /// as a linear scan in element order would.
     pub fn nearest(&self, pos: Vec3, dir: Vec3) -> Option<Hit> {
         let mut best: Option<Hit> = None;
         let mut best_t = f64::INFINITY;
-        let mut ts = [0.0; 2];
-        for el in &self.elements {
-            // bounding-sphere rejection
-            let oc = pos - el.center;
-            let b = oc.dot(dir);
-            let cc = oc.norm2() - el.radius * el.radius;
-            if cc > 0.0 && b > 0.0 {
+        let mut best_el = usize::MAX;
+        if self.bvh.nodes.is_empty() {
+            for ei in 0..self.elements.len() {
+                self.test_element(ei, pos, dir, &mut best, &mut best_t, &mut best_el);
+            }
+            return best;
+        }
+        let o = pos.to_array();
+        let d = dir.to_array();
+        let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let nodes = &self.bvh.nodes;
+        let Some(t_root) = crate::bvh::Bvh::enter(&nodes[0], o, inv) else { return None };
+        let mut stack: [(u32, f64); 64] = [(0, 0.0); 64];
+        stack[0] = (0, t_root);
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let (ni, t_in) = stack[sp];
+            if t_in > best_t {
                 continue;
             }
-            let disc = b * b - cc;
-            if disc < 0.0 || (-b - disc.sqrt()) > best_t {
-                continue;
-            }
-            for &mi in &el.meshes {
-                let m = &self.meshes[mi];
-                let o = m.frame.to_local_point(pos);
-                let d = m.frame.to_local_dir(dir);
-                if let Some((t, _)) = m.mesh.intersect(o, d, crate::geometry::T_MIN, best_t) {
-                    best_t = t;
-                    best = Some(Hit { t, surf: self.surfaces.len() + mi, p_local: o + d * t });
+            let n = &nodes[ni as usize];
+            if n.count > 0 {
+                for &ei in &self.bvh.items[n.first as usize..(n.first + n.count) as usize] {
+                    self.test_element(ei as usize, pos, dir, &mut best, &mut best_t, &mut best_el);
                 }
+                continue;
             }
-            for si in el.surfaces.clone() {
-                let s = &self.surfaces[si];
-                let o = s.frame.to_local_point(pos);
-                let d = s.frame.to_local_dir(dir);
-                let n = s.shape.intersect(o, d, &mut ts);
-                for &t in &ts[..n] {
-                    if t >= best_t {
-                        break;
+            let (l, r) = (n.first, n.first + 1);
+            let tl = crate::bvh::Bvh::enter(&nodes[l as usize], o, inv);
+            let tr = crate::bvh::Bvh::enter(&nodes[r as usize], o, inv);
+            // push the farther child first so the nearer one is visited next
+            let mut push = |c: u32, t: Option<f64>| {
+                if let Some(t) = t {
+                    if t <= best_t && sp < stack.len() {
+                        stack[sp] = (c, t);
+                        sp += 1;
                     }
-                    let p = o + d * t;
-                    if s.bound.contains(p) {
-                        best_t = t;
-                        best = Some(Hit { t, surf: si, p_local: p });
-                        break;
-                    }
+                }
+            };
+            match (tl, tr) {
+                (Some(a), Some(b)) if a <= b => {
+                    push(r, tr);
+                    push(l, tl);
+                }
+                _ => {
+                    push(l, tl);
+                    push(r, tr);
                 }
             }
         }
         best
+    }
+
+    #[inline]
+    fn test_element(&self, ei: usize, pos: Vec3, dir: Vec3, best: &mut Option<Hit>, best_t: &mut f64, best_el: &mut usize) {
+        let el = &self.elements[ei];
+        // bounding-sphere rejection
+        let oc = pos - el.center;
+        let b = oc.dot(dir);
+        let cc = oc.norm2() - el.radius * el.radius;
+        if cc > 0.0 && b > 0.0 {
+            return;
+        }
+        let disc = b * b - cc;
+        if disc < 0.0 || (-b - disc.sqrt()) > *best_t {
+            return;
+        }
+        // a lower element index wins a tie (linear-scan order)
+        let better = |t: f64, best_t: f64, best_el: usize| t < best_t || (t == best_t && ei < best_el);
+        let mut ts = [0.0; 2];
+        for &mi in &el.meshes {
+            let m = &self.meshes[mi];
+            let o = m.frame.to_local_point(pos);
+            let d = m.frame.to_local_dir(dir);
+            let t_max = if ei < *best_el { best_t.next_up() } else { *best_t };
+            if let Some((t, _)) = m.mesh.intersect(o, d, crate::geometry::T_MIN, t_max) {
+                if better(t, *best_t, *best_el) {
+                    *best_t = t;
+                    *best_el = ei;
+                    *best = Some(Hit { t, surf: self.surfaces.len() + mi, p_local: o + d * t });
+                }
+            }
+        }
+        for si in el.surfaces.clone() {
+            let s = &self.surfaces[si];
+            let o = s.frame.to_local_point(pos);
+            let d = s.frame.to_local_dir(dir);
+            let n = s.shape.intersect(o, d, &mut ts);
+            for &t in &ts[..n] {
+                if !better(t, *best_t, *best_el) {
+                    break;
+                }
+                let p = o + d * t;
+                if s.bound.contains(p) {
+                    *best_t = t;
+                    *best_el = ei;
+                    *best = Some(Hit { t, surf: si, p_local: p });
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -430,11 +503,11 @@ pub fn grating_orders(world: &World, ray: &Ray, lines_per_mm: f64, reflective: b
 impl<'a> TraceCtx<'a> {
     fn record_segment(&self, acc: &mut Acc, ray: &Ray, b: Vec3) {
         acc.segments_traced += 1;
-        if ray.record {
+        if ray.record && acc.segs.len() < self.max_segs.min(acc.seg_cap) {
             acc.segs.push(Segment {
                 a: ray.pos,
                 b,
-                rel_power: (ray.power / ray.launch_power) as f32,
+                rel_power: if ray.launch_power > 0.0 { (ray.power / ray.launch_power) as f32 } else { 0.0 },
                 wl_nm: (ray.wl * 1e3) as f32,
                 source: ray.source,
                 order: ray.order,
@@ -500,7 +573,13 @@ impl<'a> TraceCtx<'a> {
         let w = self.world;
         stack.clear();
         stack.push(root);
+        let mut n = 0u32;
         while let Some(mut ray) = stack.pop() {
+            n = n.wrapping_add(1);
+            if n % 8192 == 0 && (self.cancel)() {
+                stack.clear();
+                return;
+            }
             acc.rays += 1;
             if ray.depth > self.max_depth {
                 acc.max_depth += ray.power;
@@ -690,8 +769,10 @@ impl<'a> TraceCtx<'a> {
                                     self.push(stack, acc, rng, r);
                                 }
                                 None => {
+                                    // coating / opaque-exit absorption: also a heat source
                                     let _ = tot;
                                     acc.absorbed[surf.elem] += ray.power;
+                                    acc.heat[surf.elem] += ray.power;
                                 }
                             }
                         }
@@ -755,6 +836,8 @@ pub fn run_cancellable(world: &World, scene: &Scene, cancel: &(dyn Fn() -> bool 
         wl_lo_um: lo * 1e-3,
         wl_hi_um: hi * 1e-3,
         escape_len: (0.25 * extent).max(50.0),
+        cancel,
+        max_segs: st.max_display_segments,
     };
     const CHUNK: usize = 2048;
     let jobs: Vec<(usize, usize)> = world
@@ -765,7 +848,7 @@ pub fn run_cancellable(world: &World, scene: &Scene, cancel: &(dyn Fn() -> bool 
         .collect();
     jobs.par_iter()
         .fold(
-            || Acc::new(n_elems, world, n_sources),
+            || Acc { seg_cap: st.max_display_segments, ..Acc::new(n_elems, world, n_sources) },
             |mut acc, &(si, chunk)| {
                 if cancel() {
                     return acc;
@@ -788,7 +871,7 @@ pub fn run_cancellable(world: &World, scene: &Scene, cancel: &(dyn Fn() -> bool 
                 acc
             },
         )
-        .reduce(|| Acc::new(n_elems, world, n_sources), |a, b| a.merge(b))
+        .reduce(|| Acc { seg_cap: st.max_display_segments, ..Acc::new(n_elems, world, n_sources) }, |a, b| a.merge(b))
 }
 
 #[cfg(test)]

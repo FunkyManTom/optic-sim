@@ -10,6 +10,7 @@ interface Props {
   result: SimResult | null;
   selected: string | null;
   showGhosts: boolean;
+  theme?: "dark" | "light";
 }
 
 const MATS: Record<string, () => THREE.Material> = {
@@ -88,7 +89,7 @@ function elementObject(e: Element): THREE.Object3D {
   return group;
 }
 
-export default function View3D({ elements, result, selected, showGhosts }: Props) {
+export default function View3D({ elements, result, selected, showGhosts, theme = "dark" }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const three = useRef<{ renderer: THREE.WebGLRenderer; scene: THREE.Scene; camera: THREE.PerspectiveCamera; controls: OrbitControls; content: THREE.Group } | null>(null);
 
@@ -104,7 +105,7 @@ export default function View3D({ elements, result, selected, showGhosts }: Props
       return;
     }
     renderer.setPixelRatio(window.devicePixelRatio);
-    renderer.setClearColor(0x0d1117);
+    renderer.setClearColor(theme === "light" ? 0xffffff : 0x0d1117);
     el.appendChild(renderer.domElement);
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 20000);
@@ -117,7 +118,7 @@ export default function View3D({ elements, result, selected, showGhosts }: Props
     const dl = new THREE.DirectionalLight(0xffffff, 1.2);
     dl.position.set(200, -300, 500);
     scene.add(dl);
-    const grid = new THREE.GridHelper(2000, 80, 0x30363d, 0x1c2128);
+    const grid = theme === "light" ? new THREE.GridHelper(2000, 80, 0xb0b8c1, 0xdde3e9) : new THREE.GridHelper(2000, 80, 0x30363d, 0x1c2128);
     grid.rotateX(Math.PI / 2);
     grid.position.z = -40;
     scene.add(grid);

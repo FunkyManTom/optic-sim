@@ -91,6 +91,32 @@ pub fn validate(inner_d: f64, wall: f64, segs: &[TubeSegment]) -> Result<(), Str
     Ok(())
 }
 
+/// Refuse tessellations that would not fit in memory (e.g. an enormous bend radius at a µm
+/// tolerance): estimated triangles = rings × chords around, 4 per quad.
+pub fn check_budget(inner_d: f64, wall: f64, segs: &[TubeSegment], tol: f64) -> Result<(), String> {
+    const MAX_TRIANGLES: f64 = 4.0e6;
+    if !(tol > 0.0 && tol.is_finite()) {
+        return Err(format!("tube tolerance must be > 0 (got {tol})"));
+    }
+    let ro = inner_d / 2.0 + wall;
+    let around = chords(ro, 2.0 * std::f64::consts::PI, tol, 12).min(4096) as f64;
+    let mut rings = 2.0 * segs.len() as f64;
+    for s in segs {
+        if let TubeSegment::Bend { radius_mm, angle_deg, .. } = *s {
+            if radius_mm > 0.0 {
+                let tol_c = tol.clamp(1e-6, radius_mm + ro);
+                let step = 2.0 * (1.0 - tol_c / (radius_mm + ro)).clamp(-1.0, 1.0).acos();
+                rings += angle_deg.abs().to_radians() / step.max(1e-300);
+            }
+        }
+    }
+    let tris = rings * around * 4.0;
+    if !(tris <= MAX_TRIANGLES) {
+        return Err(format!("tube wall would need ≈{tris:.1e} triangles at {tol} mm tolerance (limit {MAX_TRIANGLES:.0e}); raise the tolerance or reduce the bend radius"));
+    }
+    Ok(())
+}
+
 /// Centreline stations: segment ends plus intermediate points on bends (spaced for `tol` at
 /// radius `bend_r + ro`, the outer side of the bend, where chords deviate most). A mitred corner
 /// (radius 0) turns the frame in place and adds no station.

@@ -64,10 +64,12 @@ pub struct SafetyReport {
     pub damage: Vec<DamageCheck>,
     pub b_integral: Vec<BIntegral>,
     pub thermal_lens: Vec<ThermalLens>,
+    /// Ghost foci and bulk-damage checks on all significant beam paths.
+    pub ghosts: crate::ghost::GhostReport,
     pub warnings: Vec<String>,
 }
 
-fn level(ratio: f64) -> String {
+pub fn level(ratio: f64) -> String {
     if ratio >= 1.0 {
         "damage likely".into()
     } else if ratio >= 0.5 {
@@ -77,44 +79,51 @@ fn level(ratio: f64) -> String {
     }
 }
 
+/// Surface LIDT checks along one caustic, for its surfaces from index `from` on.
+pub fn surface_damage(scene: &Scene, world: &World, c: &Caustic, from: usize) -> Vec<DamageCheck> {
+    let mut out = vec![];
+    let el_spec = |id: &str| scene.elements.iter().find(|e| e.id == id);
+    let Some(src) = world.sources.iter().find(|s| s.id == c.source_id) else { return out };
+    let lam_nm = c.wavelength_nm;
+    let p_avg = src.power;
+    for sb in c.surfaces.iter().skip(from) {
+        let Some(e) = el_spec(&sb.element_id) else { continue };
+        let Some(l) = &e.lidt else { continue };
+        let (w1, w2) = (sb.wx.max(1e-6), sb.wy.max(1e-6));
+        if let (Some(pl), Some(tau)) = (&l.pulsed, src.emission.duration()) {
+            let rep_rate = match &src.emission {
+                crate::scene::Emission::Pulsed { rep_rate_hz, .. } => *rep_rate_hz,
+                _ => 1.0,
+            };
+            let energy = p_avg / rep_rate.max(1e-30);
+            // Gaussian peak fluence 2E/(π w₁ w₂); mm² → cm²
+            let f = 2.0 * energy * sb.power_in / (PI * w1 * w2) * 100.0;
+            let thr = pl.fluence_j_cm2 * (tau / pl.pulse_s).sqrt() * (lam_nm / pl.wl_nm);
+            let ratio = f / thr;
+            let mut note = String::new();
+            let tr = tau / pl.pulse_s;
+            if !(0.01..=100.0).contains(&tr) || tau < 1e-11 {
+                note = "pulse length far from the datasheet reference — √τ scaling is unreliable (ultrashort pulses damage by ionisation)".into();
+            }
+            out.push(DamageCheck { source_id: c.source_id.clone(), element_id: sb.element_id.clone(), surface: sb.surface.clone(), kind: "pulsed fluence".into(), value: f, threshold: thr, unit: "J/cm²".into(), ratio, level: level(ratio), note });
+        }
+        if let Some(cw) = &l.cw {
+            // linear power density: P / (1/e² diameter), mm → cm
+            let lpd = p_avg * sb.power_in / (2.0 * (w1 * w2).sqrt()) * 10.0;
+            let thr = cw.w_per_cm * (lam_nm / cw.wl_nm);
+            let ratio = lpd / thr;
+            out.push(DamageCheck { source_id: c.source_id.clone(), element_id: sb.element_id.clone(), surface: sb.surface.clone(), kind: "CW linear power density".into(), value: lpd, threshold: thr, unit: "W/cm".into(), ratio, level: level(ratio), note: String::new() });
+        }
+    }
+    out
+}
+
 pub fn check(scene: &Scene, world: &World, acc: &Acc, caustics: &[Caustic]) -> SafetyReport {
     let mut rep = SafetyReport::default();
-    let el_spec = |id: &str| scene.elements.iter().find(|e| e.id == id);
 
     // ---------------- damage ----------------
     for c in caustics {
-        let Some(src) = world.sources.iter().find(|s| s.id == c.source_id) else { continue };
-        let lam_nm = c.wavelength_nm;
-        let p_avg = src.power;
-        for sb in &c.surfaces {
-            let Some(e) = el_spec(&sb.element_id) else { continue };
-            let Some(l) = &e.lidt else { continue };
-            let (w1, w2) = (sb.wx.max(1e-6), sb.wy.max(1e-6));
-            if let (Some(pl), Some(tau)) = (&l.pulsed, src.emission.duration()) {
-                let rep_rate = match &src.emission {
-                    crate::scene::Emission::Pulsed { rep_rate_hz, .. } => *rep_rate_hz,
-                    _ => 1.0,
-                };
-                let energy = p_avg / rep_rate.max(1e-30);
-                // Gaussian peak fluence 2E/(π w₁ w₂); mm² → cm²
-                let f = 2.0 * energy * sb.power_in / (PI * w1 * w2) * 100.0;
-                let thr = pl.fluence_j_cm2 * (tau / pl.pulse_s).sqrt() * (lam_nm / pl.wl_nm);
-                let ratio = f / thr;
-                let mut note = String::new();
-                let tr = tau / pl.pulse_s;
-                if !(0.01..=100.0).contains(&tr) || tau < 1e-11 {
-                    note = "pulse length far from the datasheet reference — √τ scaling is unreliable (ultrashort pulses damage by ionisation)".into();
-                }
-                rep.damage.push(DamageCheck { source_id: c.source_id.clone(), element_id: sb.element_id.clone(), surface: sb.surface.clone(), kind: "pulsed fluence".into(), value: f, threshold: thr, unit: "J/cm²".into(), ratio, level: level(ratio), note });
-            }
-            if let Some(cw) = &l.cw {
-                // linear power density: P / (1/e² diameter), mm → cm
-                let lpd = p_avg * sb.power_in / (2.0 * (w1 * w2).sqrt()) * 10.0;
-                let thr = cw.w_per_cm * (lam_nm / cw.wl_nm);
-                let ratio = lpd / thr;
-                rep.damage.push(DamageCheck { source_id: c.source_id.clone(), element_id: sb.element_id.clone(), surface: sb.surface.clone(), kind: "CW linear power density".into(), value: lpd, threshold: thr, unit: "W/cm".into(), ratio, level: level(ratio), note: String::new() });
-            }
-        }
+        rep.damage.extend(surface_damage(scene, world, c, 0));
     }
     for d in &rep.damage {
         if d.level != "ok" {
@@ -163,7 +172,7 @@ pub fn check(scene: &Scene, world: &World, acc: &Acc, caustics: &[Caustic]) -> S
                 sf.push((m.clone(), pcr));
             }
         }
-        per.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        per.sort_by(|a, b| b.1.total_cmp(&a.1));
         let lvl = if total >= 3.0 { "severe" } else if total >= 1.0 { "caution" } else { "ok" };
         if lvl != "ok" {
             rep.warnings.push(format!(
@@ -196,17 +205,20 @@ pub fn check(scene: &Scene, world: &World, acc: &Acc, caustics: &[Caustic]) -> S
         // first medium owned by the element (its glass)
         let Some(med) = world.media.iter().find(|m| m.owner == Some(el.scene_index)) else { continue };
         // beam radius at the element: strongest caustic that passes through it
-        let mut w: Option<(f64, f64)> = None; // (radius, power)
+        // (radius mm, absolute power W, wavelength µm) of the strongest beam through it
+        let mut w: Option<(f64, f64, f64)> = None;
         for c in caustics {
+            let p_src = world.sources.iter().find(|s| s.id == c.source_id).map_or(0.0, |s| s.power);
             if let Some(sb) = c.surfaces.iter().find(|s| s.element_id == el.id) {
                 let r = (sb.wx * sb.wy).sqrt();
-                if w.is_none_or(|x| sb.power_in > x.1) {
-                    w = Some((r, sb.power_in));
+                let p = sb.power_in * p_src;
+                if w.is_none_or(|x| p > x.1) {
+                    w = Some((r, p, c.wavelength_nm * 1e-3));
                 }
             }
         }
         let (k, dndt) = (med.mat.thermal.as_ref().map(|t| t.conductivity), med.mat.dn_dt);
-        let Some((wr, _)) = w else { continue };
+        let Some((wr, _, lam_um)) = w else { continue };
         let (Some(k), Some(dndt)) = (k, dndt) else {
             if heat > 1e-3 {
                 rep.thermal_lens.push(ThermalLens {
@@ -223,7 +235,6 @@ pub fn check(scene: &Scene, world: &World, acc: &Acc, caustics: &[Caustic]) -> S
         };
         let w_m = wr * 1e-3;
         let f_m = PI * k * w_m * w_m / (heat * dndt);
-        let lam_um = caustics.first().map(|c| c.wavelength_nm * 1e-3).unwrap_or(1.0);
         let opd_waves = heat * dndt / (2.0 * PI * k) / (lam_um * 1e-6);
         let lvl = if opd_waves.abs() >= 0.25 { "significant" } else if opd_waves.abs() >= 1.0 / 14.0 { "noticeable" } else { "ok" };
         if lvl != "ok" {
